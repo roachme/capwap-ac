@@ -15,7 +15,7 @@ OBJS = $(SRCS:.c=.o)
 #LDLIBS = -lconfig
 CFLAGS = -I../libcapwap/src -I../libcapwap/include/capwap -Wall -fbounds-check -Wpedantic -Wextra
 
-.PHONY: all clean libcapwap common
+.PHONY: all clean libcapwap common re
 
 all: $(BUILD_DIR)/$(PROGRAM)
 
@@ -38,3 +38,5 @@ clean:
 	rm -rf $(OBJS) $(BUILD_DIR)
 	$(MAKE) -C libcapwap clean
 	$(MAKE) -C common clean
+
+re: clean $(BUILD_DIR)/$(PROGRAM)

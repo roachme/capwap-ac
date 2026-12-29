@@ -1485,6 +1485,19 @@ reparse_datagram:
             if (cw_config_status_req_get(&rx, &req, &dr) == 0) {
                 CW_LOG_I("<- Config Status Request (seq=%u, ac=%s)",
                        ctrl.seq_num, req.ac_name);
+                for (int i = 0; i < req.tx_power_count; i++)
+                    CW_LOG_I("   radio %u TX power: %u dBm",
+                           req.tx_powers[i].radio_id, req.tx_powers[i].tx_power);
+                for (int i = 0; i < req.tx_power_level_count; i++) {
+                    char levels[256] = "";
+                    size_t off = 0;
+                    for (uint16_t j = 0; j < req.tx_power_levels[i].num_levels && off < sizeof(levels) - 4; j++)
+                        off += (size_t)snprintf(levels + off, sizeof(levels) - off, "%s%u",
+                                                j ? " " : "", req.tx_power_levels[i].power_level[j]);
+                    CW_LOG_I("   radio %u TX power levels (%u): %s",
+                           req.tx_power_levels[i].radio_id,
+                           req.tx_power_levels[i].num_levels, levels);
+                }
                 if (p) {
                     p->state = CW_STATE_CONFIGURE;
                     p->seq_num = ctrl.seq_num;

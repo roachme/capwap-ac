@@ -336,15 +336,17 @@ static void send_ctl_error(int sock, uint32_t req_type, uint8_t seq, uint8_t rid
                            const struct sockaddr_storage *peer, socklen_t peer_len,
                            uint32_t result_code)
 {
-    uint8_t out[CW_PACKET_SIZE];
     cw_buf_t tx;
+    uint8_t out[CW_PACKET_SIZE];
+    cw_hdr_t hdr = CW_HRD_INIT(rid);
+
     cw_buf_init(&tx, out, sizeof(out));
 
-    cw_hdr_t hdr = { .preamble = 0, .hlen = 2, .rid = rid, .wbid = 1 };
     if (cw_hdr_put(&tx, &hdr) < 0)
         return;
 
     size_t ctrl_start = tx.offset;
+    /* TODO: use macro function CW_CTRL_INIT(). */
     cw_ctrl_hdr_t ctrl = {
         .msg_type = req_type + 1, .seq_num = seq, .msg_elem_len = 0, .flags = 0,
     };
@@ -364,20 +366,19 @@ static void send_ctl_error(int sock, uint32_t req_type, uint8_t seq, uint8_t rid
  * TAP interface. Returns 1 on success, 0 if there is no TAP, -1 on error. */
 static int data_forward_to_tap(int tapfd, const uint8_t *frame, size_t len)
 {
-    if (tapfd < 0)
-        return 0;
+    ssize_t w;
+
     if (len < 14) { /* drop sub-Ethernet garbage */
         CW_LOG_D("tap: dropped short frame (%zu bytes)", len);
         return -1;
     }
-    ssize_t w = write(tapfd, frame, len);
-    if (w < 0 && errno == EAGAIN)
+    if ((w = write(tapfd, frame, len)) < 0 && errno == EAGAIN)
         return 0; /* non-blocking full; silently drop like a busy tap */
     if (w < 0) {
         CW_LOG_E("tap: write failed (%s)", strerror(errno));
         return -1;
     }
-    CW_LOG_D("tap: forwarded %zd bytes to wired side", w);
+    CW_LOG_I("tap: forwarded %zd bytes to wired side", w);
     return 1;
 }
 
@@ -385,8 +386,9 @@ static int data_forward_to_tap(int tapfd, const uint8_t *frame, size_t len)
  * Updates that peer's downlink counters. Returns 1 on success, 0 otherwise. */
 static int data_send_to_peer(int dsock, wtp_peer_t *p, const uint8_t *frame, size_t len)
 {
-    uint8_t out[CW_PACKET_SIZE];
     cw_buf_t tx;
+    uint8_t out[CW_PACKET_SIZE];
+
     cw_buf_init(&tx, out, sizeof(out));
     if (cw_data_frame_put(&tx, 0, false, (uint8_t *)frame, len) < 0)
         return 0; /* too large for one datagram */
@@ -411,18 +413,16 @@ static int data_send_to_peer(int dsock, wtp_peer_t *p, const uint8_t *frame, siz
 static int data_forward_to_wtps(int dsock, const uint8_t *frame, size_t len,
                                 const wtp_peer_t *origin, bool wired_learn)
 {
-    if (len < 14)
-        return 0;
-
+    int sent = 0;
     const uint8_t *dst_mac = frame;      /* bytes 0..5 */
     const uint8_t *src_mac = frame + 6;  /* bytes 6..11 */
-
     bool is_bcast = memcmp(dst_mac, (const uint8_t[]){ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, 6) == 0;
 
+    if (len < 14)
+        return 0;
     if (wired_learn && !is_bcast)
         station_learn(NULL, src_mac);   /* peer=NULL marks a wired-side station */
 
-    int sent = 0;
     pthread_mutex_lock(&g_peers_lock);
     wtp_peer_t *dest_peer = is_bcast ? NULL : station_lookup_locked(dst_mac);
     for (size_t i = 0; i < MAX_WTP_PEERS; i++) {
@@ -447,20 +447,22 @@ static int data_forward_to_wtps(int dsock, const uint8_t *frame, size_t len,
 static void *data_plane_thread(void *arg)
 {
     int opt = 0;
-    int dsock = socket(AF_INET6, SOCK_DGRAM, 0);
-    if (dsock < 0) {
-        CW_LOG_E("data socket (v6)");
-        return NULL;
-    }
-
-    setsockopt(dsock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    setsockopt(dsock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)); /* dual-stack */
-
+    int dsock = -1;
     struct sockaddr_in6 daddr = {
         .sin6_family = AF_INET6,
         .sin6_port   = htons(CW_DATA_UDP_PORT),
         .sin6_addr   = in6addr_any,
     };
+
+    if ((dsock = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
+        CW_LOG_E("data socket (v6)");
+        return NULL;
+    }
+
+    /* TODO: pro'ly need to check return value of called functions below... */
+    setsockopt(dsock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(dsock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)); /* dual-stack */
+
 
     if (bind(dsock, (struct sockaddr *)&daddr, sizeof(daddr)) < 0) {
         CW_LOG_E("data bind (v6)");

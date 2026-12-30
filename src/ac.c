@@ -1233,8 +1233,20 @@ int main(void)
     int opt = 0;
     pthread_t data_thread;
     pthread_t mgmt_thread;
+    /* Bound the control recv so the loop can periodically reap expired
+     * ChangeStatePendingTimer peers instead of blocking forever. */
+    struct timeval rcv_tv = {
+        .tv_sec  = AC_TIMER_GRANULARITY_MS / 1000,
+        .tv_usec = (AC_TIMER_GRANULARITY_MS % 1000) * 1000,
+    };
+    struct sockaddr_in6 addr = {
+        .sin6_family = AF_INET6,
+        .sin6_port   = htons(CW_CTRL_UDP_PORT),
+        .sin6_addr   = in6addr_any,          /* :: - accept all, incl. v4-mapped */
+    };
 
-    CW_LOG_INIT("AC");
+    /* TODO: use debug toggle from AC config.  */
+    CW_LOG_INIT("AC", true);
 
     /* Dual-stack control socket (RFC 5415 §3.1.1 transport): bind AF_INET6 on
      * the unspecified address with IPV6_V6ONLY=0, so native IPv6 peers (::1)
@@ -1246,37 +1258,24 @@ int main(void)
 
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)); /* dual-stack */
-
-    struct sockaddr_in6 addr = {
-        .sin6_family = AF_INET6,
-        .sin6_port   = htons(CW_CTRL_UDP_PORT),
-        .sin6_addr   = in6addr_any,          /* :: - accept all, incl. v4-mapped */
-    };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
     if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        CW_LOG_E("bind (v6)");
+        CW_LOG_E("Failed: bind (v6)");
         close(sock);
         return 1;
     }
 
     CW_LOG_I("Listening dual-stack on port %d (IPv6 :: + IPv4 ::ffff)...", CW_CTRL_UDP_PORT);
 
-    /* Bound the control recv so the loop can periodically reap expired
-     * ChangeStatePendingTimer peers instead of blocking forever. */
-    struct timeval rcv_tv = {
-        .tv_sec  = AC_TIMER_GRANULARITY_MS / 1000,
-        .tv_usec = (AC_TIMER_GRANULARITY_MS % 1000) * 1000,
-    };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-
     if (pthread_create(&data_thread, NULL, data_plane_thread, NULL) != 0) {
-        CW_LOG_E("pthread_create(data)");
+        CW_LOG_E("Failed pthread_create(data)");
         close(sock);
         return 1;
     }
 
     if (pthread_create(&mgmt_thread, NULL, management_thread, NULL) != 0) {
-        CW_LOG_E("pthread_create(mgmt)");
+        CW_LOG_E("Failed pthread_create(mgmt)");
         close(sock);
         return 1;
     }

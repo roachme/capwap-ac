@@ -37,48 +37,24 @@ enum frag_result {
     FRAG_DROP,          /* malformed/overlapping/oversized; discard         */
 };
 
-typedef struct conn {
-    int server_fd;
-    int client_fd;
-    struct sockaddr_in server_addr;
-    struct sockaddr_in client_addr;
-    socklen_t client_len;
-} conn_t;
-
-typedef struct ac_session {
-    conn_t data_plane;
-    conn_t control_plane;
-} ac_session_t;
-
-typedef struct ac {
-    capwap_state_t state;
-} ac_t;
-
 static int send_ctrl_reply(int sock, const struct sockaddr_storage *peer, socklen_t peer_len,
                            uint32_t msg_type, uint8_t seq_num, uint8_t rid,
                            int (*pack_fn)(cw_buf_t *),
                            wtp_peer_t *pcache)
 {
-    uint8_t out[CW_PACKET_SIZE];
     cw_buf_t tx;
+    uint8_t out[CW_PACKET_SIZE];
+    cw_hdr_t hdr = CW_HRD_INIT(rid);
+    cw_ctrl_hdr_t ctrl = CW_CTRL_INIT(msg_type, seq_num);
+
     cw_buf_init(&tx, out, sizeof(out));
 
-    cw_hdr_t hdr = {
-        .preamble = 0,
-        .hlen     = 2,
-        .rid      = rid,
-        .wbid     = 1,
-    };
     if (cw_hdr_put(&tx, &hdr) < 0)
         return -1;
 
+    /* Save cotrol header offset.  */
     size_t ctrl_start = tx.offset;
-    cw_ctrl_hdr_t ctrl = {
-        .msg_type     = msg_type,
-        .seq_num      = seq_num,
-        .msg_elem_len = 0,
-        .flags        = 0,
-    };
+
     if (cw_ctrl_hdr_put(&tx, &ctrl) < 0)
         return -1;
 

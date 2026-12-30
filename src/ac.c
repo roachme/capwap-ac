@@ -81,6 +81,13 @@ typedef struct ac {
  * The peer-table capacity must match the AC's advertised max-WTP capacity so
  * the two never drift. */
 #define MAX_WTP_PEERS CW_AC_MAX_WTPS
+
+/*
+ * @brief Connected WTP object
+ *
+ * @details In-memory session object representing a single connected WTP and
+ * its active CAPWAP connection state.
+ */
 typedef struct wtp_peer {
     bool              in_use;
     struct sockaddr_storage addr;   /* control-plane peer (IP + source port) */
@@ -1227,6 +1234,246 @@ static void *management_thread(void *arg)
     return NULL;
 }
 
+static int handle_discovery_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
+{
+    cw_discovery_req_t req;
+    capwap_decode_result_t dr;
+    wtp_peer_t *p = find_peer_or_create(&peer, peer_len);
+    if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
+        return 1; /* duplicate resent from cache, or stale ignored */
+    if (cw_discovery_request_get(&rx, &req, &dr) == 0) {
+        CW_LOG_I("<- Discovery Request (seq=%u, model=%s)",
+                ctrl.seq_num, req.board_data.model_num);
+        if (p) {
+            p->state = CW_STATE_DISCOVERY;
+            p->seq_num = ctrl.seq_num;
+        }
+        send_ctrl_reply(sock, &peer, peer_len,
+                CW_CTRL_MSG_DISCOVERY_RES, ctrl.seq_num, hdr.rid,
+                pack_discovery_resp_wrapper, p);
+        CW_LOG_I("-> Sent Discovery Response");
+    } else {
+        /* §4.5.1.5: missing mandatory -> Result 20; unrecognized
+         * element -> Result 21; malformed -> discard silently. */
+        if (dr == CAPWAP_DECODE_MISSING) {
+            send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
+                    &peer, peer_len,
+                    CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
+            CW_LOG_I("<- Discovery Request (seq=%u) missing mandatory element",
+                    ctrl.seq_num);
+        } else if (dr == CAPWAP_DECODE_UNKNOWN) {
+            send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
+                    &peer, peer_len,
+                    CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
+            CW_LOG_I("<- Discovery Request (seq=%u) had unrecognized element",
+                    ctrl.seq_num);
+        }
+    }
+    return 0;
+}
+
+static int handle_primary_discovery_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
+{
+    /* RFC 5415 §5.3/§5.4: a Run-state WTP that lost its primary AC
+     * probes for it with a Primary Discovery Request; the AC answers
+     * with a Primary Discovery Response advertising its services. The
+     * mandatory element set matches Discovery Request, so reuse that
+     * parser; the Response reuses the AC Descriptor/Name builder. */
+    cw_discovery_req_t preq;
+    capwap_decode_result_t pdr;
+    wtp_peer_t *p = find_peer(&peer);           /* WTP already known (Run) */
+    if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
+        return 0;
+    if (cw_discovery_request_get(&rx, &preq, &pdr) == 0) {
+        CW_LOG_I("<- Primary Discovery Request (seq=%u, model=%s)",
+                ctrl.seq_num, preq.board_data.model_num);
+        if (p)
+            p->seq_num = ctrl.seq_num;          /* keep the session intact */
+        send_ctrl_reply(sock, &peer, peer_len,
+                CW_CTRL_MSG_PRIMARY_DISCOVERY_RES, ctrl.seq_num, hdr.rid,
+                pack_discovery_resp_wrapper, p);
+        CW_LOG_I("-> Sent Primary Discovery Response (primary AC available)");
+    } else {
+        if (pdr == CAPWAP_DECODE_MISSING) {
+            send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
+                    &peer, peer_len,
+                    CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
+            CW_LOG_I("<- Primary Discovery (seq=%u) missing mandatory element",
+                    ctrl.seq_num);
+        } else if (pdr == CAPWAP_DECODE_UNKNOWN) {
+            send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
+                    &peer, peer_len,
+                    CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
+            CW_LOG_I("<- Primary Discovery (seq=%u) had unrecognized element",
+                    ctrl.seq_num);
+        }
+    }
+    return 0;
+}
+
+static int handle_join_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
+{
+    cw_join_request_t req;
+    capwap_decode_result_t dr;
+    wtp_peer_t *p = find_peer_or_create(&peer, peer_len);
+    if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
+        return 0; /* duplicate resent from cache, or stale ignored */
+    if (cw_join_request_get(&rx, &req, &dr) == 0) {
+        CW_LOG_I("<- Join Request (seq=%u, wtp=%s, loc=%s)",
+                ctrl.seq_num, req.wtp_name, req.location_data);
+        if (p) {
+            pthread_mutex_lock(&g_peers_lock);
+            p->state = CW_STATE_JOIN;
+            p->seq_num = ctrl.seq_num;
+            memcpy(p->session_id, req.session_id, CW_SESSION_ID_LEN);
+            strncpy(p->wtp_name, req.wtp_name, sizeof(p->wtp_name) - 1);
+            p->wtp_name[sizeof(p->wtp_name) - 1] = '\0';
+            /* Learn the WTP's radio set for RID bookkeeping (§3.4). */
+            learn_wtp_radios(p, &req);
+            pthread_mutex_unlock(&g_peers_lock);
+        }
+        send_ctrl_reply(sock, &peer, peer_len,
+                CW_CTRL_MSG_JOIN_RES, ctrl.seq_num, hdr.rid,
+                pack_join_resp_wrapper, p);
+        {
+            /* Radio summary for visibility in the control-plane log. */
+            char rsum[96] = "";
+            if (p)
+                peer_radio_summary(p, rsum, sizeof(rsum));
+            CW_LOG_I("-> Sent Join Response (Result=Success, active=%d/%d, radios=%s)",
+                    connected_wtps(), MAX_WTP_PEERS, p ? rsum : "(none)");
+        }
+    } else if (dr == CAPWAP_DECODE_MISSING) {
+        send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+                CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
+        CW_LOG_I("<- Join Request (seq=%u) missing mandatory element",
+                ctrl.seq_num);
+    } else if (dr == CAPWAP_DECODE_UNKNOWN) {
+        send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+                CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
+        CW_LOG_I("<- Join Request (seq=%u) had unrecognized element",
+                ctrl.seq_num);
+    }
+
+    return 0;
+}
+
+static int handle_configuration_status_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
+{
+    cw_config_status_req_t req;
+    capwap_decode_result_t dr;
+    wtp_peer_t *p = find_peer(&peer);
+    if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
+        return 0; /* duplicate resent from cache, or stale ignored */
+    if (cw_config_status_req_get(&rx, &req, &dr) == 0) {
+        CW_LOG_I("<- Config Status Request (seq=%u, ac=%s)",
+                ctrl.seq_num, req.ac_name);
+        for (int i = 0; i < req.tx_power_count; i++)
+            CW_LOG_I("   radio %u TX power: %u dBm",
+                    req.tx_powers[i].radio_id, req.tx_powers[i].tx_power);
+        for (int i = 0; i < req.tx_power_level_count; i++) {
+            char levels[256] = "";
+            size_t off = 0;
+            for (uint16_t j = 0; j < req.tx_power_levels[i].num_levels && off < sizeof(levels) - 4; j++)
+                off += (size_t)snprintf(levels + off, sizeof(levels) - off, "%s%u",
+                        j ? " " : "", req.tx_power_levels[i].power_level[j]);
+            CW_LOG_I("   radio %u TX power levels (%u): %s",
+                    req.tx_power_levels[i].radio_id,
+                    req.tx_power_levels[i].num_levels, levels);
+        }
+        if (p) {
+            p->state = CW_STATE_CONFIGURE;
+            p->seq_num = ctrl.seq_num;
+        }
+        send_ctrl_reply(sock, &peer, peer_len,
+                CW_CTRL_MSG_CONFIGURATION_STATUS_RES, ctrl.seq_num, hdr.rid,
+                pack_config_resp_wrapper, p);
+        CW_LOG_I("-> Sent Config Status Response");
+    } else if (dr == CAPWAP_DECODE_MISSING) {
+        send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+                CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
+        CW_LOG_I("<- Config Status (seq=%u) missing mandatory element",
+                ctrl.seq_num);
+    } else if (dr == CAPWAP_DECODE_UNKNOWN) {
+        send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+                CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
+        CW_LOG_I("<- Config Status (seq=%u) had unrecognized element",
+                ctrl.seq_num);
+    }
+    return 0;
+}
+
+static int handle_change_state_event_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
+{
+    cw_change_state_event_req_t req;
+    wtp_peer_t *p = find_peer(&peer);
+    if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
+        return 0; /* duplicate resent from cache, or stale ignored */
+    /* Multi-radio RID bookkeeping (§3.4): a radio-specific Change State
+     * must address a radio the WTP advertised in Join (or RID 0, the
+     * aggregate/WTP-wide form). Reject an unknown RID outright. */
+    if (!rid_is_valid(p, hdr.rid)) {
+        CW_LOG_I("Change State (seq=%u) RID=%u not a known radio -> dropped",
+                ctrl.seq_num, hdr.rid);
+        return 0;
+    }
+    if (cw_change_state_event_req_get(&rx, &req) == 0) {
+        /* Validate each per-radio operational-state element too. */
+        bool bad_radio = false;
+        for (uint8_t i = 0; i < req.radio_count && !bad_radio; i++)
+            if (!rid_is_valid(p, req.radios[i].radio_id))
+                bad_radio = true;
+        if (bad_radio) {
+            CW_LOG_I("Change State (seq=%u) referenced an unknown radio -> dropped",
+                    ctrl.seq_num);
+            return 0;
+        }
+        CW_LOG_I("<- Change State Event Request (seq=%u, rid=%u, radios=%u)",
+                ctrl.seq_num, hdr.rid, req.radio_count);
+        if (p) {
+            /* The Change State exchange is now pending; it must complete
+             * before ChangeStatePendingTimer (RFC 5415 §4.7.6) or the
+             * session is removed in the next reap cycle. */
+            pthread_mutex_lock(&g_peers_lock);
+            p->state = CW_STATE_RUN;
+            p->seq_num = ctrl.seq_num;
+            p->cs_pending = true;
+            p->cs_deadline_ms = now_ms() + (int64_t)CW_TIMER_CHANGE_STATE_PENDING * 1000;
+            pthread_mutex_unlock(&g_peers_lock);
+        }
+        send_ctrl_reply(sock, &peer, peer_len,
+                CW_CTRL_MSG_CHANGE_STATE_EVENT_RES, ctrl.seq_num, hdr.rid,
+                pack_change_state_resp_wrapper, p);
+        if (p)
+            CW_LOG_I("-> WTP %s now in RUN (active=%d/%d)",
+                    p->wtp_name[0] ? p->wtp_name : "(unnamed)",
+                    connected_wtps(), MAX_WTP_PEERS);
+        else
+            CW_LOG_I("-> Sent Change State Event Response (WTP now in RUN)");
+    }
+    return 0;
+}
+
+static int handle_echo_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr)
+{
+    wtp_peer_t *p = find_peer(&peer);
+    CW_LOG_I("<- Echo Request (seq=%u)", ctrl.seq_num);
+    if (p) {
+        pthread_mutex_lock(&g_peers_lock);
+        p->seq_num = ctrl.seq_num;
+        /* An Echo Request from a WTP that was mid-Change-State proves the
+         * exchange completed; clear the pending timer. Any other message
+         * from a still-pending peer is left outstanding so it reaps. */
+        p->cs_pending = false;
+        pthread_mutex_unlock(&g_peers_lock);
+    }
+    send_ctrl_reply(sock, &peer, peer_len,
+            CW_CTRL_MSG_ECHO_RES, ctrl.seq_num, hdr.rid,
+            cw_echo_resp_put, p);
+    CW_LOG_I("-> Sent Echo Response");
+    return 0;
+}
+
 int main(void)
 {
     int sock;
@@ -1256,6 +1503,7 @@ int main(void)
         return 1;
     }
 
+    /* TODO: pro'ly need to check return values. */
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)); /* dual-stack */
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
@@ -1306,9 +1554,9 @@ int main(void)
 reparse_datagram:
         {
         cw_buf_t rx;
-        cw_buf_init(&rx, in, (size_t)n);
-
         cw_hdr_t hdr;
+
+        cw_buf_init(&rx, in, (size_t)n);
         if (cw_hdr_get(&rx, &hdr) < 0) {
             CW_LOG_E("Malformed CAPWAP header");
             continue;
@@ -1356,238 +1604,29 @@ reparse_datagram:
 
         switch (ctrl.msg_type) {
         case CW_CTRL_MSG_DISCOVERY_REQ: {
-            cw_discovery_req_t req;
-            capwap_decode_result_t dr;
-            wtp_peer_t *p = find_peer_or_create(&peer, peer_len);
-            if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
-                break; /* duplicate resent from cache, or stale ignored */
-            if (cw_discovery_request_get(&rx, &req, &dr) == 0) {
-                CW_LOG_I("<- Discovery Request (seq=%u, model=%s)",
-                       ctrl.seq_num, req.board_data.model_num);
-                if (p) {
-                    p->state = CW_STATE_DISCOVERY;
-                    p->seq_num = ctrl.seq_num;
-                }
-                send_ctrl_reply(sock, &peer, peer_len,
-                                CW_CTRL_MSG_DISCOVERY_RES, ctrl.seq_num, hdr.rid,
-                                pack_discovery_resp_wrapper, p);
-                CW_LOG_I("-> Sent Discovery Response");
-            } else {
-                /* §4.5.1.5: missing mandatory -> Result 20; unrecognized
-                 * element -> Result 21; malformed -> discard silently. */
-                if (dr == CAPWAP_DECODE_MISSING) {
-                    send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
-                                   &peer, peer_len,
-                                   CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
-                    CW_LOG_I("<- Discovery Request (seq=%u) missing mandatory element",
-                           ctrl.seq_num);
-                } else if (dr == CAPWAP_DECODE_UNKNOWN) {
-                    send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
-                                   &peer, peer_len,
-                                   CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
-                    CW_LOG_I("<- Discovery Request (seq=%u) had unrecognized element",
-                           ctrl.seq_num);
-                }
-            }
+            handle_discovery_req(sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
-
         case CW_CTRL_MSG_PRIMARY_DISCOVERY_REQ: {
-            /* RFC 5415 §5.3/§5.4: a Run-state WTP that lost its primary AC
-             * probes for it with a Primary Discovery Request; the AC answers
-             * with a Primary Discovery Response advertising its services. The
-             * mandatory element set matches Discovery Request, so reuse that
-             * parser; the Response reuses the AC Descriptor/Name builder. */
-            cw_discovery_req_t preq;
-            capwap_decode_result_t pdr;
-            wtp_peer_t *p = find_peer(&peer);           /* WTP already known (Run) */
-            if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
-                break;
-            if (cw_discovery_request_get(&rx, &preq, &pdr) == 0) {
-                CW_LOG_I("<- Primary Discovery Request (seq=%u, model=%s)",
-                       ctrl.seq_num, preq.board_data.model_num);
-                if (p)
-                    p->seq_num = ctrl.seq_num;          /* keep the session intact */
-                send_ctrl_reply(sock, &peer, peer_len,
-                                CW_CTRL_MSG_PRIMARY_DISCOVERY_RES, ctrl.seq_num, hdr.rid,
-                                pack_discovery_resp_wrapper, p);
-                CW_LOG_I("-> Sent Primary Discovery Response (primary AC available)");
-            } else {
-                if (pdr == CAPWAP_DECODE_MISSING) {
-                    send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
-                                   &peer, peer_len,
-                                   CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
-                    CW_LOG_I("<- Primary Discovery (seq=%u) missing mandatory element",
-                           ctrl.seq_num);
-                } else if (pdr == CAPWAP_DECODE_UNKNOWN) {
-                    send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
-                                   &peer, peer_len,
-                                   CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
-                    CW_LOG_I("<- Primary Discovery (seq=%u) had unrecognized element",
-                           ctrl.seq_num);
-                }
-            }
+            handle_primary_discovery_req(sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
-
         case CW_CTRL_MSG_JOIN_REQ: {
-            cw_join_request_t req;
-            capwap_decode_result_t dr;
-            wtp_peer_t *p = find_peer_or_create(&peer, peer_len);
-            if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
-                break; /* duplicate resent from cache, or stale ignored */
-            if (cw_join_request_get(&rx, &req, &dr) == 0) {
-                CW_LOG_I("<- Join Request (seq=%u, wtp=%s, loc=%s)",
-                       ctrl.seq_num, req.wtp_name, req.location_data);
-                if (p) {
-                    pthread_mutex_lock(&g_peers_lock);
-                    p->state = CW_STATE_JOIN;
-                    p->seq_num = ctrl.seq_num;
-                    memcpy(p->session_id, req.session_id, CW_SESSION_ID_LEN);
-                    strncpy(p->wtp_name, req.wtp_name, sizeof(p->wtp_name) - 1);
-                    p->wtp_name[sizeof(p->wtp_name) - 1] = '\0';
-                    /* Learn the WTP's radio set for RID bookkeeping (§3.4). */
-                    learn_wtp_radios(p, &req);
-                    pthread_mutex_unlock(&g_peers_lock);
-                }
-                send_ctrl_reply(sock, &peer, peer_len,
-                                CW_CTRL_MSG_JOIN_RES, ctrl.seq_num, hdr.rid,
-                                pack_join_resp_wrapper, p);
-                {
-                    /* Radio summary for visibility in the control-plane log. */
-                    char rsum[96] = "";
-                    if (p)
-                        peer_radio_summary(p, rsum, sizeof(rsum));
-                    CW_LOG_I("-> Sent Join Response (Result=Success, active=%d/%d, radios=%s)",
-                           connected_wtps(), MAX_WTP_PEERS, p ? rsum : "(none)");
-                }
-            } else if (dr == CAPWAP_DECODE_MISSING) {
-                send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
-                               CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
-                CW_LOG_I("<- Join Request (seq=%u) missing mandatory element",
-                       ctrl.seq_num);
-            } else if (dr == CAPWAP_DECODE_UNKNOWN) {
-                send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
-                               CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
-                CW_LOG_I("<- Join Request (seq=%u) had unrecognized element",
-                       ctrl.seq_num);
-            }
+            handle_join_req(sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
-
         case CW_CTRL_MSG_CONFIGURATION_STATUS_REQ: {
-            cw_config_status_req_t req;
-            capwap_decode_result_t dr;
-            wtp_peer_t *p = find_peer(&peer);
-            if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
-                break; /* duplicate resent from cache, or stale ignored */
-            if (cw_config_status_req_get(&rx, &req, &dr) == 0) {
-                CW_LOG_I("<- Config Status Request (seq=%u, ac=%s)",
-                       ctrl.seq_num, req.ac_name);
-                for (int i = 0; i < req.tx_power_count; i++)
-                    CW_LOG_I("   radio %u TX power: %u dBm",
-                           req.tx_powers[i].radio_id, req.tx_powers[i].tx_power);
-                for (int i = 0; i < req.tx_power_level_count; i++) {
-                    char levels[256] = "";
-                    size_t off = 0;
-                    for (uint16_t j = 0; j < req.tx_power_levels[i].num_levels && off < sizeof(levels) - 4; j++)
-                        off += (size_t)snprintf(levels + off, sizeof(levels) - off, "%s%u",
-                                                j ? " " : "", req.tx_power_levels[i].power_level[j]);
-                    CW_LOG_I("   radio %u TX power levels (%u): %s",
-                           req.tx_power_levels[i].radio_id,
-                           req.tx_power_levels[i].num_levels, levels);
-                }
-                if (p) {
-                    p->state = CW_STATE_CONFIGURE;
-                    p->seq_num = ctrl.seq_num;
-                }
-                send_ctrl_reply(sock, &peer, peer_len,
-                                CW_CTRL_MSG_CONFIGURATION_STATUS_RES, ctrl.seq_num, hdr.rid,
-                                pack_config_resp_wrapper, p);
-                CW_LOG_I("-> Sent Config Status Response");
-            } else if (dr == CAPWAP_DECODE_MISSING) {
-                send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
-                               CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
-                CW_LOG_I("<- Config Status (seq=%u) missing mandatory element",
-                       ctrl.seq_num);
-            } else if (dr == CAPWAP_DECODE_UNKNOWN) {
-                send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
-                               CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
-                CW_LOG_I("<- Config Status (seq=%u) had unrecognized element",
-                       ctrl.seq_num);
-            }
+            handle_configuration_status_req(sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
-
         case CW_CTRL_MSG_CHANGE_STATE_EVENT_REQ: {
-            cw_change_state_event_req_t req;
-            wtp_peer_t *p = find_peer(&peer);
-            if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
-                break; /* duplicate resent from cache, or stale ignored */
-            /* Multi-radio RID bookkeeping (§3.4): a radio-specific Change State
-             * must address a radio the WTP advertised in Join (or RID 0, the
-             * aggregate/WTP-wide form). Reject an unknown RID outright. */
-            if (!rid_is_valid(p, hdr.rid)) {
-                CW_LOG_I("Change State (seq=%u) RID=%u not a known radio -> dropped",
-                       ctrl.seq_num, hdr.rid);
-                break;
-            }
-            if (cw_change_state_event_req_get(&rx, &req) == 0) {
-                /* Validate each per-radio operational-state element too. */
-                bool bad_radio = false;
-                for (uint8_t i = 0; i < req.radio_count && !bad_radio; i++)
-                    if (!rid_is_valid(p, req.radios[i].radio_id))
-                        bad_radio = true;
-                if (bad_radio) {
-                    CW_LOG_I("Change State (seq=%u) referenced an unknown radio -> dropped",
-                           ctrl.seq_num);
-                    break;
-                }
-                CW_LOG_I("<- Change State Event Request (seq=%u, rid=%u, radios=%u)",
-                       ctrl.seq_num, hdr.rid, req.radio_count);
-                if (p) {
-                    /* The Change State exchange is now pending; it must complete
-                     * before ChangeStatePendingTimer (RFC 5415 §4.7.6) or the
-                     * session is removed in the next reap cycle. */
-                    pthread_mutex_lock(&g_peers_lock);
-                    p->state = CW_STATE_RUN;
-                    p->seq_num = ctrl.seq_num;
-                    p->cs_pending = true;
-                    p->cs_deadline_ms = now_ms() + (int64_t)CW_TIMER_CHANGE_STATE_PENDING * 1000;
-                    pthread_mutex_unlock(&g_peers_lock);
-                }
-                send_ctrl_reply(sock, &peer, peer_len,
-                                CW_CTRL_MSG_CHANGE_STATE_EVENT_RES, ctrl.seq_num, hdr.rid,
-                                pack_change_state_resp_wrapper, p);
-                if (p)
-                    CW_LOG_I("-> WTP %s now in RUN (active=%d/%d)",
-                           p->wtp_name[0] ? p->wtp_name : "(unnamed)",
-                           connected_wtps(), MAX_WTP_PEERS);
-                else
-                    CW_LOG_I("-> Sent Change State Event Response (WTP now in RUN)");
-            }
+            handle_change_state_event_req(sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
-
         case CW_CTRL_MSG_ECHO_REQ: {
-            wtp_peer_t *p = find_peer(&peer);
-            CW_LOG_I("<- Echo Request (seq=%u)", ctrl.seq_num);
-            if (p) {
-                pthread_mutex_lock(&g_peers_lock);
-                p->seq_num = ctrl.seq_num;
-                /* An Echo Request from a WTP that was mid-Change-State proves the
-                 * exchange completed; clear the pending timer. Any other message
-                 * from a still-pending peer is left outstanding so it reaps. */
-                p->cs_pending = false;
-                pthread_mutex_unlock(&g_peers_lock);
-            }
-            send_ctrl_reply(sock, &peer, peer_len,
-                            CW_CTRL_MSG_ECHO_RES, ctrl.seq_num, hdr.rid,
-                            cw_echo_resp_put, p);
-            CW_LOG_I("-> Sent Echo Response");
+            handle_echo_req(sock, ctrl, peer, peer_len, hdr);
             break;
         }
-
         default:
             CW_LOG_I("Unknown message type: %u", ctrl.msg_type);
             break;

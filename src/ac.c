@@ -289,8 +289,9 @@ static wtp_peer_t *find_peer_by_data_addr(const struct sockaddr_storage *addr)
 
 static wtp_peer_t *find_peer_or_create(const struct sockaddr_storage *addr, socklen_t addr_len)
 {
-    pthread_mutex_lock(&g_peers_lock);
     wtp_peer_t *p = NULL;
+
+    pthread_mutex_lock(&g_peers_lock);
     for (size_t i = 0; i < MAX_WTP_PEERS; i++) {
         if (!g_peers[i].in_use)
             continue;
@@ -1234,12 +1235,18 @@ static void *management_thread(void *arg)
     return NULL;
 }
 
-static int handle_discovery_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
+static int handle_discovery_req(int ctrl_sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
 {
+    wtp_peer_t *p = NULL;
     cw_discovery_req_t req;
     capwap_decode_result_t dr;
-    wtp_peer_t *p = find_peer_or_create(&peer, peer_len);
-    if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
+
+    if (!(p = find_peer_or_create(&peer, peer_len))) {
+        // TODO: send discovery response that max WTP limit is reached.
+        return 1;
+    }
+
+    if (handle_cached_duplicate(ctrl_sock, p, &peer, peer_len, ctrl.seq_num) != 0)
         return 1; /* duplicate resent from cache, or stale ignored */
     if (cw_discovery_request_get(&rx, &req, &dr) == 0) {
         CW_LOG_I("<- Discovery Request (seq=%u, model=%s)",
@@ -1248,7 +1255,7 @@ static int handle_discovery_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_st
             p->state = CW_STATE_DISCOVERY;
             p->seq_num = ctrl.seq_num;
         }
-        send_ctrl_reply(sock, &peer, peer_len,
+        send_ctrl_reply(ctrl_sock, &peer, peer_len,
                 CW_CTRL_MSG_DISCOVERY_RES, ctrl.seq_num, hdr.rid,
                 pack_discovery_resp_wrapper, p);
         CW_LOG_I("-> Sent Discovery Response");
@@ -1256,13 +1263,13 @@ static int handle_discovery_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_st
         /* §4.5.1.5: missing mandatory -> Result 20; unrecognized
          * element -> Result 21; malformed -> discard silently. */
         if (dr == CAPWAP_DECODE_MISSING) {
-            send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
+            send_ctl_error(ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
                     &peer, peer_len,
                     CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
             CW_LOG_I("<- Discovery Request (seq=%u) missing mandatory element",
                     ctrl.seq_num);
         } else if (dr == CAPWAP_DECODE_UNKNOWN) {
-            send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
+            send_ctl_error(ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
                     &peer, peer_len,
                     CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
             CW_LOG_I("<- Discovery Request (seq=%u) had unrecognized element",
@@ -1457,7 +1464,7 @@ static int handle_change_state_event_req(int sock, cw_ctrl_hdr_t ctrl, struct so
 static int handle_echo_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr)
 {
     wtp_peer_t *p = find_peer(&peer);
-    CW_LOG_I("<- Echo Request (seq=%u)", ctrl.seq_num);
+    CW_LOG_I("<- Recv Echo Request (seq=%u)", ctrl.seq_num);
     if (p) {
         pthread_mutex_lock(&g_peers_lock);
         p->seq_num = ctrl.seq_num;
@@ -1470,14 +1477,15 @@ static int handle_echo_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage
     send_ctrl_reply(sock, &peer, peer_len,
             CW_CTRL_MSG_ECHO_RES, ctrl.seq_num, hdr.rid,
             cw_echo_resp_put, p);
-    CW_LOG_I("-> Sent Echo Response");
+    CW_LOG_I("-> Sent Echo Response (seq=%u)", ctrl.seq_num);
     return 0;
 }
 
 int main(void)
 {
-    int sock;
-    int opt = 0;
+    int opt_sock = 0;
+    int ctrl_sock = -1;
+    cw_ctrl_hdr_t ctrl;
     pthread_t data_thread;
     pthread_t mgmt_thread;
     /* Bound the control recv so the loop can periodically reap expired
@@ -1498,19 +1506,19 @@ int main(void)
     /* Dual-stack control socket (RFC 5415 §3.1.1 transport): bind AF_INET6 on
      * the unspecified address with IPV6_V6ONLY=0, so native IPv6 peers (::1)
      * and IPv4 peers (127.0.0.1, seen as ::ffff:127.0.0.1) are both accepted. */
-    if ((sock = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
+    if ((ctrl_sock = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
         CW_LOG_E("socket(AF_INET6)");
         return 1;
     }
 
     /* TODO: pro'ly need to check return values. */
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)); /* dual-stack */
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    setsockopt(ctrl_sock, SOL_SOCKET, SO_REUSEADDR, &opt_sock, sizeof(opt_sock));
+    setsockopt(ctrl_sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt_sock, sizeof(opt_sock)); /* dual-stack */
+    setsockopt(ctrl_sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
-    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    if (bind(ctrl_sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         CW_LOG_E("Failed: bind (v6)");
-        close(sock);
+        close(ctrl_sock);
         return 1;
     }
 
@@ -1518,13 +1526,13 @@ int main(void)
 
     if (pthread_create(&data_thread, NULL, data_plane_thread, NULL) != 0) {
         CW_LOG_E("Failed pthread_create(data)");
-        close(sock);
+        close(ctrl_sock);
         return 1;
     }
 
     if (pthread_create(&mgmt_thread, NULL, management_thread, NULL) != 0) {
         CW_LOG_E("Failed pthread_create(mgmt)");
-        close(sock);
+        close(ctrl_sock);
         return 1;
     }
 
@@ -1534,7 +1542,7 @@ int main(void)
         struct sockaddr_storage peer;
         socklen_t peer_len = sizeof(peer);
 
-        ssize_t n = recvfrom(sock, in, sizeof(in), 0, (struct sockaddr *)&peer, &peer_len);
+        ssize_t n = recvfrom(ctrl_sock, in, sizeof(in), 0, (struct sockaddr *)&peer, &peer_len);
 
         /* On a timed-out recv, reap stale/exchange and idle sessions and keep
          * listening (a silent WTP that drops off the control channel is dropped
@@ -1547,7 +1555,7 @@ int main(void)
                 CW_LOG_I("WTP sessions removed after idle timeout (active=%d/%d)",
                        connected_wtps(), MAX_WTP_PEERS);
             expire_stale_fragments();
-            retransmit_stale_responses(sock);
+            retransmit_stale_responses(ctrl_sock);
             continue;
         }
 
@@ -1596,44 +1604,47 @@ reparse_datagram:
             goto reparse_datagram;
         }
 
-        cw_ctrl_hdr_t ctrl;
         if (cw_ctrl_hdr_get(&rx, &ctrl) < 0) {
             CW_LOG_E("Malformed CAPWAP header");
             continue;
         }
 
+        /* TODO: functions should return code status. What do to when error
+         * occurs in one of them?  */
         switch (ctrl.msg_type) {
         case CW_CTRL_MSG_DISCOVERY_REQ: {
-            handle_discovery_req(sock, ctrl, peer, peer_len, hdr, rx);
+            handle_discovery_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_PRIMARY_DISCOVERY_REQ: {
-            handle_primary_discovery_req(sock, ctrl, peer, peer_len, hdr, rx);
+            handle_primary_discovery_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_JOIN_REQ: {
-            handle_join_req(sock, ctrl, peer, peer_len, hdr, rx);
+            handle_join_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_CONFIGURATION_STATUS_REQ: {
-            handle_configuration_status_req(sock, ctrl, peer, peer_len, hdr, rx);
+            handle_configuration_status_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_CHANGE_STATE_EVENT_REQ: {
-            handle_change_state_event_req(sock, ctrl, peer, peer_len, hdr, rx);
+            handle_change_state_event_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_ECHO_REQ: {
-            handle_echo_req(sock, ctrl, peer, peer_len, hdr);
+            handle_echo_req(ctrl_sock, ctrl, peer, peer_len, hdr);
             break;
         }
         default:
+            /* TODO: maybe add some info like from who this malformed control
+             * message came from?  */
             CW_LOG_I("Unknown message type: %u", ctrl.msg_type);
             break;
         }
         } /* end reparse_datagram block */
     }
 
-    close(sock);
+    close(ctrl_sock);
     return 0;
 }

@@ -76,7 +76,7 @@ static int send_ctrl_reply(int sock, const struct sockaddr_storage *peer, sockle
     /* Save outgoing traffic (AC -> WTP): every response the AC sends on the
      * control plane is serialised through this one function, so capture the
      * full datagram here (tx.offset is the complete response length). */
-    pcap_save_tx(&tx, "ac-tx.pcap");
+    pcap_save_tx(&tx, "ac.pcap");
 
     /* Cache the serialized Response for this peer so a duplicate Request (same
      * seq) can be answered from cache without reprocessing (RFC 5415 §4.5.3).
@@ -1137,12 +1137,13 @@ reparse_datagram:
          * Initialise it before use so offset points at the first byte. */
         cw_buf_init(&rx, in, (size_t)n);
 
-        /* Save incoming (rx) traffic from WTPs into ac-rx.pcap. The datagram
+        /* Save incoming (rx) traffic from WTPs into ac.pcap. The datagram
          * is the full n-byte buffer just received (offset is set to n so
          * pcap_save captures every byte; it is reset before header parsing).
-         * Outgoing AC responses are captured in send_ctrl_reply() -> ac-tx.pcap. */
+         * Outgoing AC responses are captured in send_ctrl_reply() into the
+         * same ac.pcap file, so the one capture holds both directions. */
         rx.offset = (size_t)n;
-        pcap_save_rx(&rx, "ac-rx.pcap");
+        pcap_save_rx(&rx, "ac.pcap");
         rx.offset = 0;
 
         if (cw_hdr_get(&rx, &hdr) < 0) {

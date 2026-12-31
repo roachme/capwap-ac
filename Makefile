@@ -22,10 +22,17 @@ all: $(BUILD_DIR)/$(PROGRAM)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(LIBCAPWAP): | $(BUILD_DIR)
+# Re-run the child make whenever any source in the submodule changes. Without
+# file prerequisites on these archive targets, make stops re-invoking the
+# sub-make once the .a exists, so edits to e.g. common/pcap.c would never be
+# recompiled into libcommon.a.
+COMMON_SRCS = $(wildcard common/*.c) $(wildcard common/*.h)
+LIBCAPWAP_SRCS = $(wildcard libcapwap/src/*.c) $(wildcard libcapwap/include/capwap/*.h)
+
+$(LIBCAPWAP): $(LIBCAPWAP_SRCS) | $(BUILD_DIR)
 	$(MAKE) -C libcapwap
 
-$(LIBCOMMON): | $(BUILD_DIR)
+$(LIBCOMMON): $(COMMON_SRCS) | $(BUILD_DIR)
 	$(MAKE) -C common
 
 %.o: %.c $(DEPS)

@@ -1130,6 +1130,7 @@ reparse_datagram:
 
         /* Save incomming traffic from WTPs */
         // TODO: also save outgoing traffic (AC's responses)
+        printf("pcap save it into ac-rx.pcap\n");
         pcap_save((const cw_buf_t*)in, "ac-rx.pcap");
 
         cw_buf_init(&rx, in, (size_t)n);

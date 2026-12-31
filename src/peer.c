@@ -5,8 +5,8 @@
 
 /* TODO: Make these variables local to this module  */
 wtp_peer_t g_peers[MAX_WTP_PEERS];
-pthread_mutex_t g_peers_lock = PTHREAD_MUTEX_INITIALIZER;
 station_ctx_t g_stations[MAX_STATION_ENTRIES];
+pthread_mutex_t g_peers_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* TODO:  move it into another module cuz it's not directly related to peer module.  */
 /* Monotonic clock in milliseconds (RFC 5415 timers need a wall independent of
@@ -105,7 +105,7 @@ void peer_addr_str(const struct sockaddr_storage *sa, char *out, size_t outlen)
     }
 }
 
-wtp_peer_t *find_peer(const struct sockaddr_storage *addr)
+wtp_peer_t *peer_find(const struct sockaddr_storage *addr)
 {
     pthread_mutex_lock(&g_peers_lock);
     for (size_t i = 0; i < MAX_WTP_PEERS; i++) {
@@ -120,7 +120,7 @@ wtp_peer_t *find_peer(const struct sockaddr_storage *addr)
     return NULL;
 }
 
-wtp_peer_t *find_peer_by_data_addr(const struct sockaddr_storage *addr)
+wtp_peer_t *peer_find_by_data_addr(const struct sockaddr_storage *addr)
 {
     pthread_mutex_lock(&g_peers_lock);
     for (size_t i = 0; i < MAX_WTP_PEERS; i++) {
@@ -135,7 +135,7 @@ wtp_peer_t *find_peer_by_data_addr(const struct sockaddr_storage *addr)
     return NULL;
 }
 
-wtp_peer_t *find_peer_or_create(const struct sockaddr_storage *addr, socklen_t addr_len)
+wtp_peer_t *peer_find_or_create(const struct sockaddr_storage *addr, socklen_t addr_len)
 {
     wtp_peer_t *p = NULL;
 
@@ -251,8 +251,6 @@ void expire_stale_fragments(void)
     pthread_mutex_unlock(&g_peers_lock);
 }
 
-
-
 /* Control-channel retransmission (RFC 5415 §4.8.1/§4.8.3). Peers with a
  * cached Response that has gone unanswered for RetransmitInterval have it
  * resent, up to MaxRetransmissions; a peer that stays silent past that is
@@ -261,9 +259,9 @@ void expire_stale_fragments(void)
  * `sock` is the bound control-plane socket used to resend. */
 int retransmit_stale_responses(int sock)
 {
-    int64_t now = now_ms();
     int sent = 0;
     int removed = 0;
+    int64_t now = now_ms();
 
     pthread_mutex_lock(&g_peers_lock);
     for (size_t i = 0; i < MAX_WTP_PEERS; i++) {

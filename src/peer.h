@@ -98,14 +98,16 @@ extern wtp_peer_t g_peers[MAX_WTP_PEERS];
 extern pthread_mutex_t g_peers_lock;
 extern station_ctx_t g_stations[MAX_STATION_ENTRIES];
 
+/* TODO: add doxygen comments*/
 
-wtp_peer_t *find_peer_or_create(const struct sockaddr_storage *addr, socklen_t addr_len);
-int peer_addr_cmp(const struct sockaddr_storage *a, const struct sockaddr_storage *b);
+wtp_peer_t *peer_find_or_create(const struct sockaddr_storage *addr, socklen_t addr_len);
+wtp_peer_t *peer_find(const struct sockaddr_storage *addr);
+wtp_peer_t *peer_find_by_data_addr(const struct sockaddr_storage *addr);
+
 void peer_touch(const struct sockaddr_storage *addr);
+
+int peer_addr_cmp(const struct sockaddr_storage *a, const struct sockaddr_storage *b);
 void peer_addr_str(const struct sockaddr_storage *sa, char *out, size_t outlen);
-wtp_peer_t *find_peer(const struct sockaddr_storage *addr);
-wtp_peer_t *find_peer_by_data_addr(const struct sockaddr_storage *addr);
-wtp_peer_t *find_peer_or_create(const struct sockaddr_storage *addr, socklen_t addr_len);
 int reap_idle_peers(void);
 int64_t now_ms(void);
 int connected_wtps(void);

@@ -1,7 +1,7 @@
 /*
  * acctl - local CLI for the CAPWAP AC daemon.
  *
- * Connects to the AC's management Unix-domain socket (CW_AC_MGMT_SOCK, default
+ * Connects to the AC's management Unix-domain socket (CW_AC_CLI_SOCK, default
  * /tmp/capwap-ac.sock), asks for the current status, and prints the AC state,
  * the number of attached WTPs, and each WTP's live protocol state.
  *
@@ -17,14 +17,14 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-#ifndef AC_MGMT_SOCK_DEFAULT
-#define AC_MGMT_SOCK_DEFAULT "/tmp/capwap-ac.sock"
+#ifndef AC_CLI_SOCK_DEFAULT
+#define AC_CLI_SOCK_DEFAULT "/tmp/capwap-ac.sock"
 #endif
 
 #define REQ_STATUS "STATUS\n"
 #define RESP_MAX   8192
 
-/* Try the daemon's management socket. If the primary ($CW_AC_MGMT_SOCK or the
+/* Try the daemon's management socket. If the primary ($CW_AC_CLI_SOCK or the
  * default /tmp path) is unreachable, fall back to build/capwap-ac.sock, which
  * is where the compose stand (Dockerfile.ac + host bind-mount of ./build)
  * exposes the containerized daemon's socket to the host. Returns 0 and fills
@@ -34,10 +34,10 @@ static int mgmt_query(const char *req, char *resp, size_t resp_len)
     const char *candidates[3];
     int nc = 0;
 
-    const char *env = getenv("CW_AC_MGMT_SOCK");
+    const char *env = getenv("CW_AC_CLI_SOCK");
     if (env && *env)
         candidates[nc++] = env;
-    candidates[nc++] = AC_MGMT_SOCK_DEFAULT;
+    candidates[nc++] = AC_CLI_SOCK_DEFAULT;
     if (nc < 3)
         candidates[nc++] = "build/capwap-ac.sock";
 
@@ -220,7 +220,7 @@ static void usage(const char *prog)
             "state, the number of attached WTPs, and each WTP's state.\n"
             "\n"
             "Options:\n"
-            "  --sock <path>   management socket path (default: $CW_AC_MGMT_SOCK\n"
+            "  --sock <path>   management socket path (default: $CW_AC_CLI_SOCK\n"
             "                  or /tmp/capwap-ac.sock)\n"
             "  --json          machine-readable JSON output\n",
             prog, prog);
@@ -270,7 +270,7 @@ int main(int argc, char **argv)
     }
 
     if (sock)
-        setenv("CW_AC_MGMT_SOCK", sock, 1);
+        setenv("CW_AC_CLI_SOCK", sock, 1);
 
     char resp[RESP_MAX];
     if (mgmt_query(REQ_STATUS, resp, sizeof(resp)) != 0)

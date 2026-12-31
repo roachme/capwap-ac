@@ -17,6 +17,7 @@
 
 #include "peer.h"
 #include "../common/tap.h"
+#include "../common/pcap.h"
 #include "../libcapwap/src/common.h"
 #include "../libcapwap/include/capwap/capwap.h"
 
@@ -36,6 +37,14 @@ enum frag_result {
     FRAG_COMPLETE,      /* set assembled; out holds a complete datagram     */
     FRAG_DROP,          /* malformed/overlapping/oversized; discard         */
 };
+
+typedef struct ac_context {
+    size_t nwtp;                    /* Number of connected WTPs */
+    int cli_sock;                   /* CLI socket */
+    int ctrl_sock;                  /* Control plane socket */
+    int data_sock;                  /* Data plane socket */
+    char ac_name[CW_MAX_STR_LEN];   /* AC name */
+} ac_ctx_t;
 
 static int send_ctrl_reply(int sock, const struct sockaddr_storage *peer, socklen_t peer_len,
                            uint32_t msg_type, uint8_t seq_num, uint8_t rid,
@@ -446,27 +455,28 @@ static int data_forward_to_wtps(int dsock, const uint8_t *frame, size_t len,
  * encap+broadcast). Runs standalone so the control loop is unaffected. */
 static void *data_plane_thread(void *arg)
 {
+    (void)arg;
     int opt = 0;
-    int dsock = -1;
+    ac_ctx_t *ac = (ac_ctx_t*)arg;
     struct sockaddr_in6 daddr = {
         .sin6_family = AF_INET6,
         .sin6_port   = htons(CW_DATA_UDP_PORT),
         .sin6_addr   = in6addr_any,
     };
 
-    if ((dsock = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
+    if ((ac->data_sock = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
         CW_LOG_E("data socket (v6)");
         return NULL;
     }
 
     /* TODO: pro'ly need to check return value of called functions below... */
-    setsockopt(dsock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    setsockopt(dsock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)); /* dual-stack */
+    setsockopt(ac->data_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(ac->data_sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)); /* dual-stack */
 
 
-    if (bind(dsock, (struct sockaddr *)&daddr, sizeof(daddr)) < 0) {
+    if (bind(ac->data_sock, (struct sockaddr *)&daddr, sizeof(daddr)) < 0) {
         CW_LOG_E("data bind (v6)");
-        close(dsock);
+        close(ac->data_sock);
         return NULL;
     }
 
@@ -489,19 +499,19 @@ static void *data_plane_thread(void *arg)
     }
 
     struct timeval rcv_tv = { .tv_sec = 1, .tv_usec = 0 };
-    setsockopt(dsock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    setsockopt(ac->data_sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
     while (1) {
+        ssize_t n;
+        cw_buf_t rx;
+        cw_hdr_t hdr;
         uint8_t in[CW_PACKET_SIZE];
         struct sockaddr_storage peer;
         socklen_t peer_len = sizeof(peer);
 
-        ssize_t n = recvfrom(dsock, in, sizeof(in), 0, (struct sockaddr *)&peer, &peer_len);
-        if (n > 0) {
-            cw_buf_t rx;
+        if ((n = recvfrom(ac->data_sock, in, sizeof(in), 0, (struct sockaddr *)&peer, &peer_len)) > 0) {
             cw_buf_init(&rx, in, (size_t)n);
 
-            cw_hdr_t hdr;
             if (cw_hdr_get(&rx, &hdr) < 0) {
                 CW_LOG_E("Malformed data plane header");
                 continue;
@@ -564,7 +574,7 @@ static void *data_plane_thread(void *arg)
                     tx.offset += payload;
                 }
 
-                ssize_t sent = sendto(dsock, tx.data, tx.offset, 0,
+                ssize_t sent = sendto(ac->data_sock, tx.data, tx.offset, 0,
                                       (const struct sockaddr *)&peer, peer_len);
                 if (sent < 0)
                     CW_LOG_E("data sendto");
@@ -579,7 +589,7 @@ static void *data_plane_thread(void *arg)
                     CW_LOG_I("<- 802.11-tunneled frame (T=1) dropped: 802.3 mode only");
                     continue;
                 }
-                wtp_peer_t *fpeer = find_peer_by_data_addr(&peer);
+                wtp_peer_t *fpeer = peer_find_by_data_addr(&peer);
                 if (!fpeer) {
                     CW_LOG_I("<- Data frame from UNKNOWN/unbound sender -> dropped");
                     continue;
@@ -603,7 +613,7 @@ static void *data_plane_thread(void *arg)
                  * station behind one WTP can reach a station behind another
                  * across the AC. Unknown/broadcast dest -> flood every other
                  * bound RUN WTP; never reflect back to the origin. */
-                int fwd = data_forward_to_wtps(dsock, frame, frame_len, fpeer, false);
+                int fwd = data_forward_to_wtps(ac->data_sock, frame, frame_len, fpeer, false);
                 CW_LOG_D("  -> forwarded to %d WTP(s) (inter-WTP uplink steering)", fwd);
                 /* If a wired-side TAP is configured, also bridge there so one
                  * AC can serve both WTP-to-WTP and WTP-to-wired traffic. */
@@ -624,7 +634,7 @@ static void *data_plane_thread(void *arg)
                 ssize_t r = read(tapfd, frame, sizeof(frame));
                 if (r <= 0)
                     break; /* nothing more (EAGAIN or EOF) */
-                int sent = data_forward_to_wtps(dsock, frame, (size_t)r, NULL, true);
+                int sent = data_forward_to_wtps(ac->data_sock, frame, (size_t)r, NULL, true);
                 CW_LOG_I("<- TAP frame (%zd bytes) -> sent to %d WTP(s)", r, sent);
             }
         }
@@ -632,21 +642,22 @@ static void *data_plane_thread(void *arg)
 }
 
 /* ------------------------------------------------------------------ *
- * Local management interface for the CLI.
+ * Local CLI interface for the CLI.
  *
  * The daemon exposes its live state (AC status + attached WTPs and their
  * states) over a local Unix-domain stream socket so a separate CLI process
  * can query it without touching the CAPWAP control plane (UDP 5246). The
- * socket path is configurable via CW_AC_MGMT_SOCK and defaults to
+ * socket path is configurable via CW_AC_CLI_SOCK and defaults to
  * /tmp/capwap-ac.sock. Only a trusted local client should use it.
  * ------------------------------------------------------------------ */
 
-#define AC_MGMT_SOCK_DEFAULT "/tmp/capwap-ac.sock"
-#define AC_MGMT_BACKLOG      4
+#define AC_CLI_SOCK_DEFAULT "/tmp/capwap-ac.sock"
+#define AC_CLI_BACKLOG      4
 
+/* TODO: Move to libcapwap */
 /* Map a CAPWAP protocol state to a human-readable name. Local copy so the
  * daemon does not depend on the partial libcapwap names array. */
-static const char *mgmt_state_name(uint32_t state)
+static const char *state_name_to_str(uint32_t state)
 {
     switch (state) {
     case CW_STATE_IDLE:          return "IDLE";
@@ -676,7 +687,7 @@ static const char *mgmt_state_name(uint32_t state)
  *   WTP-DETAIL=<name>|<state>|<ip[:port]>
  *   ...zero or more...
  * Caller must hold g_peers_lock. */
-static size_t mgmt_serialize(char *buf, size_t buflen)
+static size_t cli_serialize(char *buf, size_t buflen)
 {
     size_t off = 0;
     int attached = 0;
@@ -712,58 +723,58 @@ static size_t mgmt_serialize(char *buf, size_t buflen)
         snprintf(portbuf, sizeof(portbuf), "%u", port);
         APPEND("WTP-DETAIL=%s|%s|%s:%s",
                p->wtp_name[0] ? p->wtp_name : "(unnamed)",
-               mgmt_state_name(p->state),
+               state_name_to_str(p->state),
                ipbuf, portbuf);
     }
 #undef APPEND
     return off;
 }
 
-/* Management socket thread: accept a CLI connection, read a one-line request,
+/* CLI socket thread: accept a CLI connection, read a one-line request,
  * and answer with the serialized status. Runs standalone so the control-plane
  * loop is unaffected by a slow or absent client. */
-static void *management_thread(void *arg)
+static void *cli_ac_thread(void *arg)
 {
-    (void)arg;
-    const char *sockpath = getenv("CW_AC_MGMT_SOCK");
-    if (!sockpath || !*sockpath)
-        sockpath = AC_MGMT_SOCK_DEFAULT;
+    struct sockaddr_un sa;
+    ac_ctx_t *ac = (ac_ctx_t*)arg;
+    const char *sockpath = getenv("CW_AC_CLI_SOCK");
 
-    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (sfd < 0) {
-        CW_LOG_E("management socket(AF_UNIX)");
+    if (!sockpath || !*sockpath)
+        sockpath = AC_CLI_SOCK_DEFAULT;
+
+    if ((ac->cli_sock = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) {
+        CW_LOG_E("Failto to create CLI socket(AF_UNIX)");
         return NULL;
     }
 
-    struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
     strncpy(sa.sun_path, sockpath, sizeof(sa.sun_path) - 1);
 
     unlink(sockpath);
-    if (bind(sfd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        CW_LOG_E("management bind(%s)", sockpath);
-        close(sfd);
+    if (bind(ac->cli_sock, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        CW_LOG_E("Failed: CLI bind(%s)", sockpath);
+        close(ac->cli_sock);
         return NULL;
     }
     /* The daemon may run as a different user than the acctl CLI (e.g. the
      * containerized acd runs as root while acctl runs on the host). Make the
      * socket world-writable after bind so the local CLI can connect. */
     (void)chmod(sockpath, 0666);
-    if (listen(sfd, AC_MGMT_BACKLOG) < 0) {
-        CW_LOG_E("management listen(%s)", sockpath);
-        close(sfd);
+    if (listen(ac->cli_sock, AC_CLI_BACKLOG) < 0) {
+        CW_LOG_E("Failed: CLI listen(%s)", sockpath);
+        close(ac->cli_sock);
         return NULL;
     }
 
-    CW_LOG_I("Management socket ready: %s (query with 'build/acctl status')", sockpath);
+    CW_LOG_I("CLI socket ready: %s (query with 'build/acctl status')", sockpath);
 
     for (;;) {
-        int cfd = accept(sfd, NULL, NULL);
+        int cfd = accept(ac->cli_sock, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR)
                 continue;
-            CW_LOG_E("management accept");
+            CW_LOG_E("CLI accept");
             break;
         }
 
@@ -772,19 +783,19 @@ static void *management_thread(void *arg)
         ssize_t nr = read(cfd, req, sizeof(req) - 1);
         if (nr > 0) {
             req[nr] = '\0';
-            CW_LOG_D("Management request: %.64s", req);
+            CW_LOG_D("CLI request: %.64s", req);
         }
 
         char out[8192];
         pthread_mutex_lock(&g_peers_lock);
-        size_t len = mgmt_serialize(out, sizeof(out));
+        size_t len = cli_serialize(out, sizeof(out));
         pthread_mutex_unlock(&g_peers_lock);
 
         (void)write(cfd, out, len);
         close(cfd);
     }
 
-    close(sfd);
+    close(ac->cli_sock);
     unlink(sockpath);
     return NULL;
 }
@@ -795,7 +806,7 @@ static int handle_discovery_req(int ctrl_sock, cw_ctrl_hdr_t ctrl, struct sockad
     cw_discovery_req_t req;
     capwap_decode_result_t dr;
 
-    if (!(p = find_peer_or_create(&peer, peer_len))) {
+    if (!(p = peer_find_or_create(&peer, peer_len))) {
         // TODO: send discovery response that max WTP limit is reached.
         return 1;
     }
@@ -842,7 +853,7 @@ static int handle_primary_discovery_req(int sock, cw_ctrl_hdr_t ctrl, struct soc
      * parser; the Response reuses the AC Descriptor/Name builder. */
     cw_discovery_req_t preq;
     capwap_decode_result_t pdr;
-    wtp_peer_t *p = find_peer(&peer);           /* WTP already known (Run) */
+    wtp_peer_t *p = peer_find(&peer);           /* WTP already known (Run) */
     if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
         return 0;
     if (cw_discovery_request_get(&rx, &preq, &pdr) == 0) {
@@ -876,7 +887,7 @@ static int handle_join_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage
 {
     cw_join_request_t req;
     capwap_decode_result_t dr;
-    wtp_peer_t *p = find_peer_or_create(&peer, peer_len);
+    wtp_peer_t *p = peer_find_or_create(&peer, peer_len);
     if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
         return 0; /* duplicate resent from cache, or stale ignored */
     if (cw_join_request_get(&rx, &req, &dr) == 0) {
@@ -923,7 +934,7 @@ static int handle_configuration_status_req(int sock, cw_ctrl_hdr_t ctrl, struct 
 {
     cw_config_status_req_t req;
     capwap_decode_result_t dr;
-    wtp_peer_t *p = find_peer(&peer);
+    wtp_peer_t *p = peer_find(&peer);
     if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
         return 0; /* duplicate resent from cache, or stale ignored */
     if (cw_config_status_req_get(&rx, &req, &dr) == 0) {
@@ -967,7 +978,7 @@ static int handle_configuration_status_req(int sock, cw_ctrl_hdr_t ctrl, struct 
 static int handle_change_state_event_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
 {
     cw_change_state_event_req_t req;
-    wtp_peer_t *p = find_peer(&peer);
+    wtp_peer_t *p = peer_find(&peer);
     if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
         return 0; /* duplicate resent from cache, or stale ignored */
     /* Multi-radio RID bookkeeping (§3.4): a radio-specific Change State
@@ -1017,7 +1028,7 @@ static int handle_change_state_event_req(int sock, cw_ctrl_hdr_t ctrl, struct so
 
 static int handle_echo_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr)
 {
-    wtp_peer_t *p = find_peer(&peer);
+    wtp_peer_t *p = peer_find(&peer);
     CW_LOG_I("<- Recv Echo Request (seq=%u)", ctrl.seq_num);
     if (p) {
         pthread_mutex_lock(&g_peers_lock);
@@ -1037,11 +1048,11 @@ static int handle_echo_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage
 
 int main(void)
 {
+    ac_ctx_t ac;
     int opt_sock = 0;
-    int ctrl_sock = -1;
     cw_ctrl_hdr_t ctrl;
     pthread_t data_thread;
-    pthread_t mgmt_thread;
+    pthread_t cli_thread;
     /* Bound the control recv so the loop can periodically reap expired
      * ChangeStatePendingTimer peers instead of blocking forever. */
     struct timeval rcv_tv = {
@@ -1060,32 +1071,32 @@ int main(void)
     /* Dual-stack control socket (RFC 5415 §3.1.1 transport): bind AF_INET6 on
      * the unspecified address with IPV6_V6ONLY=0, so native IPv6 peers (::1)
      * and IPv4 peers (127.0.0.1, seen as ::ffff:127.0.0.1) are both accepted. */
-    if ((ctrl_sock = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
+    if ((ac.ctrl_sock = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
         CW_LOG_E("socket(AF_INET6)");
         return 1;
     }
 
     /* TODO: pro'ly need to check return values. */
-    setsockopt(ctrl_sock, SOL_SOCKET, SO_REUSEADDR, &opt_sock, sizeof(opt_sock));
-    setsockopt(ctrl_sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt_sock, sizeof(opt_sock)); /* dual-stack */
-    setsockopt(ctrl_sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    setsockopt(ac.ctrl_sock, SOL_SOCKET, SO_REUSEADDR, &opt_sock, sizeof(opt_sock));
+    setsockopt(ac.ctrl_sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt_sock, sizeof(opt_sock)); /* dual-stack */
+    setsockopt(ac.ctrl_sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
-    if (bind(ctrl_sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    if (bind(ac.ctrl_sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         CW_LOG_E("Failed: bind (v6)");
-        close(ctrl_sock);
+        close(ac.ctrl_sock);
         return 1;
     }
 
     CW_LOG_I("Listening dual-stack on port %d (IPv6 :: + IPv4 ::ffff)...", CW_CTRL_UDP_PORT);
 
-    if (pthread_create(&data_thread, NULL, data_plane_thread, NULL) != 0) {
+    if (pthread_create(&data_thread, NULL, data_plane_thread, &ac) != 0) {
         CW_LOG_E("Failed pthread_create(data)");
-        close(ctrl_sock);
+        close(ac.ctrl_sock);
         return 1;
     }
-    if (pthread_create(&mgmt_thread, NULL, management_thread, NULL) != 0) {
-        CW_LOG_E("Failed pthread_create(mgmt)");
-        close(ctrl_sock);
+    if (pthread_create(&cli_thread, NULL, cli_ac_thread, &ac) != 0) {
+        CW_LOG_E("Failed pthread_create(cli)");
+        close(ac.ctrl_sock);
         return 1;
     }
 
@@ -1095,7 +1106,7 @@ int main(void)
         struct sockaddr_storage peer;
         socklen_t peer_len = sizeof(peer);
 
-        ssize_t n = recvfrom(ctrl_sock, in, sizeof(in), 0, (struct sockaddr *)&peer, &peer_len);
+        ssize_t n = recvfrom(ac.ctrl_sock, in, sizeof(in), 0, (struct sockaddr *)&peer, &peer_len);
 
         /* On a timed-out recv, reap stale/exchange and idle sessions and keep
          * listening (a silent WTP that drops off the control channel is dropped
@@ -1108,7 +1119,7 @@ int main(void)
                 CW_LOG_I("WTP sessions removed after idle timeout (active=%d/%d)",
                        connected_wtps(), MAX_WTP_PEERS);
             expire_stale_fragments();
-            retransmit_stale_responses(ctrl_sock);
+            retransmit_stale_responses(ac.ctrl_sock);
             continue;
         }
 
@@ -1116,6 +1127,10 @@ reparse_datagram:
         {
         cw_buf_t rx;
         cw_hdr_t hdr;
+
+        /* Save incomming traffic from WTPs */
+        // TODO: also save outgoing traffic (AC's responses)
+        pcap_save((const cw_buf_t*)in, "ac-rx.pcap");
 
         cw_buf_init(&rx, in, (size_t)n);
         if (cw_hdr_get(&rx, &hdr) < 0) {
@@ -1131,7 +1146,7 @@ reparse_datagram:
          * bit is a fragment and is combined (per peer + Fragment ID) before the
          * control header can be parsed. */
         if (hdr.flags & CW_HDR_FLAG_F) {
-            wtp_peer_t *p = find_peer_or_create(&peer, peer_len);
+            wtp_peer_t *p = peer_find_or_create(&peer, peer_len);
             if (!p) {
                 CW_LOG_E("Dropping fragment (table full)");
                 continue;
@@ -1166,38 +1181,38 @@ reparse_datagram:
          * occurs in one of them?  */
         switch (ctrl.msg_type) {
         case CW_CTRL_MSG_DISCOVERY_REQ: {
-            handle_discovery_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
+            handle_discovery_req(ac.ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_PRIMARY_DISCOVERY_REQ: {
-            handle_primary_discovery_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
+            handle_primary_discovery_req(ac.ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_JOIN_REQ: {
-            handle_join_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
+            handle_join_req(ac.ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_CONFIGURATION_STATUS_REQ: {
-            handle_configuration_status_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
+            handle_configuration_status_req(ac.ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_CHANGE_STATE_EVENT_REQ: {
-            handle_change_state_event_req(ctrl_sock, ctrl, peer, peer_len, hdr, rx);
+            handle_change_state_event_req(ac.ctrl_sock, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_ECHO_REQ: {
-            handle_echo_req(ctrl_sock, ctrl, peer, peer_len, hdr);
+            handle_echo_req(ac.ctrl_sock, ctrl, peer, peer_len, hdr);
             break;
         }
         default:
             /* TODO: maybe add some info like from who this malformed control
              * message came from?  */
-            CW_LOG_I("Unknown message type: %u", ctrl.msg_type);
+            CW_LOG_W("Unknown message type: %u", ctrl.msg_type);
             break;
         }
         } /* end reparse_datagram block */
     }
 
-    close(ctrl_sock);
+    close(ac.ctrl_sock);
     return 0;
 }

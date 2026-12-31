@@ -339,7 +339,7 @@ static int pack_config_resp_wrapper(cw_buf_t *tx)
 
 static int pack_change_state_resp_wrapper(cw_buf_t *tx)
 {
-    cw_change_state_event_resp_t resp = { .result_code = 0 };
+    cw_change_state_event_resp_t resp = { .result_code = CW_RESULT_SUCCESS };
     return cw_change_state_event_resp_put(tx, &resp);
 }
 

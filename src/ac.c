@@ -412,6 +412,7 @@ static int data_send_to_peer(int dsock, wtp_peer_t *p, const uint8_t *frame, siz
         (ssize_t)tx.offset)
         return 0;
 
+    pcap_save_data_tx(&tx, "ac.pcap");
     p->data_frames_tx++;
     p->data_bytes_tx += len;
     return 1;
@@ -522,6 +523,11 @@ static void *data_plane_thread(void *arg)
                 continue;
             }
 
+            /* Capture the raw data-plane datagram (both K=1 keep-alives and
+             * K=0 bridge frames, incl. STA<->STA traffic) into the shared
+             * pcap file, port 5247. */
+            pcap_save_data_rx(&rx, "ac.pcap");
+
             if (hdr.flags & CW_HDR_FLAG_K) {
                 /* K=1: keep-alive echo request; copy of the original logic. */
                 uint8_t ka_sid[CW_SESSION_ID_LEN];
@@ -583,9 +589,11 @@ static void *data_plane_thread(void *arg)
                                       (const struct sockaddr *)&peer, peer_len);
                 if (sent < 0)
                     CW_LOG_E("data sendto");
-                else
+                else {
+                    pcap_save_data_tx(&tx, "ac.pcap");
                     CW_LOG_I("<- Data keep-alive (session %s), -> echoed (%zd bytes)",
                            wtp->wtp_name[0] ? wtp->wtp_name : "(unnamed)", sent);
+                }
             } else {
                 /* K=0: encapsulated bridge frame. T=0 (802.3) carries the raw
                  * Ethernet frame after the transport header; T=1 (native 802.11)

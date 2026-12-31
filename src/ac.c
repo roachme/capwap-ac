@@ -295,7 +295,7 @@ static enum frag_result process_fragment(wtp_peer_t *p, const cw_hdr_t *hdr,
 static int pack_join_resp_wrapper(cw_buf_t *tx)
 {
     cw_join_response_t resp = {
-        .result_code = 0, /* CW_RESULT_SUCCESS */
+        .result_code = CW_RESULT_SUCCESS,
         .ac_name     = "CAPWAP-AC-01",
         .ecn_support = 1,
         .local_ipv4  = { .ipv4_addr = 0x7F000001 }, /* 127.0.0.1 */
@@ -838,8 +838,10 @@ static int handle_discovery_req(int ctrl_sock, cw_ctrl_hdr_t ctrl, struct sockad
                 pack_discovery_resp_wrapper, p);
         CW_LOG_I("-> Sent Discovery Response");
     } else {
-        /* §4.5.1.5: missing mandatory -> Result 20; unrecognized
-         * element -> Result 21; malformed -> discard silently. */
+        /* RFC5415 Section 4.6.35:
+         * 1. Missing Mandatory Message Element -> Result 20;
+         * 2. Unrecognized Message Element -> Result 21;
+         * 3. malformed -> discard silently. TODO: where did it come from??*/
         if (dr == CAPWAP_DECODE_MISSING) {
             send_ctl_error(ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
                     &peer, peer_len,

@@ -1,3 +1,10 @@
+/**
+ * @file util.c
+ * @brief Small shared helpers for the AC daemon.
+ *
+ * Monotonic time and the connected-WTP count, used across the control plane
+ * and the peer/station modules.
+ */
 #include <time.h>
 #include <stdint.h>
 #include <pthread.h>

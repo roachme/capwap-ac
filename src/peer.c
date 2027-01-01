@@ -1,3 +1,12 @@
+/**
+ * @file peer.c
+ * @brief WTP peer-session management for the AC (control plane).
+ *
+ * Implements the @ref wtp_peer_t table: peer identity and lookup, liveness and
+ * idle reaping, ChangeState enforcement, fragment-set expiry, and reliable
+ * control-delivery retransmission. The peer table is guarded by
+ * @ref g_peers_lock, which is also used by the station table (see @c sta.c).
+ */
 #include <string.h>
 #include <stdbool.h>
 #include <pthread.h>
@@ -57,9 +66,13 @@ int peer_addr_cmp(const struct sockaddr_storage *a,
     return memcmp(ip_a, ip_b, 16);
 }
 
-/* Record liveness for the peer sending `addr`: any valid control datagram
- * proves the control channel is up, so a silent WTP (no Echo, no request) can
- * eventually be reaped by reap_idle_peers() instead of leaking its slot. */
+/**
+ * @brief Record liveness for the peer sending `addr`.
+ *
+ * Any valid control datagram proves the control channel is up, so a silent WTP
+ * (no Echo, no request) can eventually be reaped by reap_idle_peers() instead
+ * of leaking its slot.
+ */
 void peer_touch(const struct sockaddr_storage *addr)
 {
     pthread_mutex_lock(&g_peers_lock);
@@ -146,16 +159,19 @@ wtp_peer_t *peer_find_or_create(const struct sockaddr_storage *addr, socklen_t a
     return p; /* NULL if table full */
 }
 
-/* Expire WTP sessions idle past their tolerance so a silently-disconnected
- * WTP cannot leak a peer-table slot (and an inflated "active WTP" count).
+/**
+ * @brief Expire WTP sessions idle past their tolerance.
+ * @return number of sessions removed.
  *
- * - A RUN WTP must be heard from (it sends Echo Requests at EchoInterval, ~30s);
- *   silence past IdleTimeout (300s) means the control channel is gone.
- * - A peer still mid-join/config that never finished its exchange is reaped
- *   after WaitJoin (60s).
- * Peers with an in-flight exchange (rtx_armed, or a pending Change State) are
- * left to their own retransmission/reap timers so the two paths don't race.
- * Returns the number of sessions removed. */
+ * A silently-disconnected WTP must not leak a peer-table slot (nor inflate the
+ * "active WTP" count):
+ * - A RUN WTP is heard from (Echo Requests at EchoInterval, ~30s); silence past
+ *   IdleTimeout (300s) means the control channel is gone.
+ * - A peer still mid-join/config that never finished is reaped after WaitJoin.
+ *
+ * Peers with an in-flight exchange (rtx_armed, or pending Change State) are left
+ * to their own retransmission/reap timers so the two paths don't race.
+ */
 int reap_idle_peers(void)
 {
     int64_t now = now_ms();
@@ -187,8 +203,12 @@ int reap_idle_peers(void)
 }
 
 
-/* Expire any peer whose Change State exchange has run past
- * ChangeStatePendingTimer (RFC 5415 §4.7.6). Returns the number removed. */
+/**
+ * @brief Expire any peer whose Change State exchange ran past its deadline.
+ * @return number removed.
+ *
+ * Enforces ChangeStatePendingTimer (RFC 5415 §4.7.6).
+ */
 int reap_expired_change_state(void)
 {
     int64_t now = now_ms();
@@ -212,8 +232,12 @@ int reap_expired_change_state(void)
     return removed;
 }
 
-/* Clear per-peer fragment sets that have been idle past FRAG_REASM_TIMEOUT_MS,
- * so an abandoned/incomplete fragmented exchange cannot stall the slot. */
+/**
+ * @brief Clear per-peer fragment sets idle past @ref FRAG_REASM_TIMEOUT_MS.
+ *
+ * An abandoned/incomplete fragmented exchange is discarded so it cannot stall
+ * its peer slot.
+ */
 void expire_stale_fragments(void)
 {
     int64_t now = now_ms();
@@ -232,12 +256,16 @@ void expire_stale_fragments(void)
     pthread_mutex_unlock(&g_peers_lock);
 }
 
-/* Control-channel retransmission (RFC 5415 §4.8.1/§4.8.3). Peers with a
- * cached Response that has gone unanswered for RetransmitInterval have it
- * resent, up to MaxRetransmissions; a peer that stays silent past that is
- * declared dead and the session torn down (matching the state machine's
- * session-loss path). Returns the number of live retransmissions performed.
- * `sock` is the bound control-plane socket used to resend. */
+/**
+ * @brief Retransmit cached responses that have gone unanswered.
+ * @param sock the bound control-plane socket used to resend.
+ * @return number of live retransmissions performed.
+ *
+ * Implements RFC 5415 §4.8.1/§4.8.3. A peer whose cached Response has gone
+ * unanswered for RetransmitInterval has it resent, up to MaxRetransmissions; a
+ * peer that stays silent past that is declared dead and its session torn down
+ * (the state machine's session-loss path).
+ */
 int retransmit_stale_responses(int sock)
 {
     int sent = 0;

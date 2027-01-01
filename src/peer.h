@@ -7,11 +7,6 @@
 #include "../libcapwap/include/capwap/capwap.h"
 
 
-/* Learned station location: maps a wireless-station MAC to the WTP peer whose
- * uplink traffic carried it. Used for known-unicast downlink steering. Guarded
- * by g_peers_lock, like the peer table. */
-#define MAX_STATION_ENTRIES 4096
-
 /* Per-WTP session tracked by the AC, keyed by control-plane peer address.
  * The peer-table capacity must match the AC's advertised max-WTP capacity so
  * the two never drift. */
@@ -88,15 +83,8 @@ typedef struct wtp_peer {
     frag_reasm_t      frag;
 } wtp_peer_t;
 
-typedef struct station_context {
-    bool     in_use;
-    uint8_t  mac[6];
-    wtp_peer_t *peer;
-} station_ctx_t;
-
 extern wtp_peer_t g_peers[MAX_WTP_PEERS];
 extern pthread_mutex_t g_peers_lock;
-extern station_ctx_t g_stations[MAX_STATION_ENTRIES];
 
 /* TODO: add doxygen comments*/
 
@@ -109,15 +97,8 @@ void peer_touch(const struct sockaddr_storage *addr);
 int peer_addr_cmp(const struct sockaddr_storage *a, const struct sockaddr_storage *b);
 void peer_addr_str(const struct sockaddr_storage *sa, char *out, size_t outlen);
 int reap_idle_peers(void);
-int64_t now_ms(void);
-int connected_wtps(void);
 int reap_expired_change_state(void);
 void expire_stale_fragments(void);
-void station_flush_peer_locked(const wtp_peer_t *peer);
 int retransmit_stale_responses(int sock);
-
-
-void station_learn(wtp_peer_t *peer, const uint8_t src_mac[6]);
-wtp_peer_t *station_lookup_locked(const uint8_t dst_mac[6]);
 
 #endif

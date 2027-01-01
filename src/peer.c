@@ -1,34 +1,15 @@
+#include <string.h>
+#include <stdbool.h>
+#include <pthread.h>
+#include <arpa/inet.h>
+
 #include "peer.h"
+#include "sta.h"
+#include "util.h"
 #include "../libcapwap/include/capwap/capwap.h"
 
-/* TODO: pro'ly need to separate peer and station modules... */
-
-/* TODO: Make these variables local to this module  */
 wtp_peer_t g_peers[MAX_WTP_PEERS];
-station_ctx_t g_stations[MAX_STATION_ENTRIES];
 pthread_mutex_t g_peers_lock = PTHREAD_MUTEX_INITIALIZER;
-
-/* TODO:  move it into another module cuz it's not directly related to peer module.  */
-/* Monotonic clock in milliseconds (RFC 5415 timers need a wall independent of
- * clock adjustments). */
-int64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-/* TODO:  move it into another module cuz it's not directly related to peer module.  */
-int connected_wtps(void)
-{
-    int n = 0;
-    pthread_mutex_lock(&g_peers_lock);
-    for (size_t i = 0; i < MAX_WTP_PEERS; i++)
-        if (g_peers[i].in_use && g_peers[i].state >= CW_STATE_RUN)
-            n++;
-    pthread_mutex_unlock(&g_peers_lock);
-    return n;
-}
 
 /* Family-agnostic peer identity comparison. IPv4-mapped IPv6 addresses
  * (::ffff:a.b.c.d) are treated as equivalent to their IPv4 form, so a
@@ -297,52 +278,4 @@ int retransmit_stale_responses(int sock)
         CW_LOG_I("Sessions removed after MaxRetransmissions (active=%d/%d)",
                connected_wtps(), MAX_WTP_PEERS);
     return sent;
-}
-
-/* Remove all learned station entries pointing to `peer` (caller holds g_peers_lock). */
-void station_flush_peer_locked(const wtp_peer_t *peer)
-{
-    if (!peer)
-        return;
-    for (size_t i = 0; i < MAX_STATION_ENTRIES; i++) {
-        if (g_stations[i].in_use && g_stations[i].peer == peer) {
-            memset(&g_stations[i], 0, sizeof(g_stations[i]));
-        }
-    }
-}
-
-
-/* Learn/refresh that `peer` owns a station with source MAC `src_mac`. */
-void station_learn(wtp_peer_t *peer, const uint8_t src_mac[6])
-{
-    pthread_mutex_lock(&g_peers_lock);
-    for (size_t i = 0; i < MAX_STATION_ENTRIES; i++) {
-        station_ctx_t *s = &g_stations[i];
-        if (s->in_use && memcmp(s->mac, src_mac, 6) == 0) {
-            s->peer = peer;                  /* moved or reconnected */
-            pthread_mutex_unlock(&g_peers_lock);
-            return;
-        }
-        if (!s->in_use) {                     /* first free slot */
-            memcpy(s->mac, src_mac, 6);
-            s->peer = peer;
-            s->in_use = true;
-            pthread_mutex_unlock(&g_peers_lock);
-            return;
-        }
-    }
-    /* Table full: drop the learning update (never steal from a live entry). */
-    pthread_mutex_unlock(&g_peers_lock);
-}
-
-/* Unlocked station lookup (caller must hold g_peers_lock). */
-wtp_peer_t *station_lookup_locked(const uint8_t dst_mac[6])
-{
-    for (size_t i = 0; i < MAX_STATION_ENTRIES; i++) {
-        station_ctx_t *s = &g_stations[i];
-        if (s->in_use && memcmp(s->mac, dst_mac, 6) == 0) {
-            return s->peer;
-        }
-    }
-    return NULL;
 }

@@ -16,6 +16,8 @@
 #include <net/if.h>
 
 #include "peer.h"
+#include "sta.h"
+#include "util.h"
 #include "config.h"
 #include "../common/capwap_common.h"
 #include "../libcapwap/src/common.h"
@@ -524,7 +526,7 @@ static void *data_plane_thread(void *arg)
         ssize_t n;
         cw_buf_t rx;
         cw_hdr_t hdr;
-        wtp_peer_t *wtp = NULL; /* WTP peer, pointer to WTP-peer table  */
+        //wtp_peer_t *wtp = NULL; /* WTP peer, pointer to WTP-peer table  */
         uint8_t in[CW_PACKET_SIZE];
         struct sockaddr_storage peer;
         socklen_t peer_len = sizeof(peer);

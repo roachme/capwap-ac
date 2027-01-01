@@ -63,19 +63,21 @@ static int send_ctrl_reply(int sock, const struct sockaddr_storage *peer, sockle
                            wtp_peer_t *pcache)
 {
     cw_buf_t tx;
+    cw_pkt_t pkt;
     uint8_t out[CW_PACKET_SIZE];
-    cw_hdr_t hdr = CW_HDR_INIT(rid, CW_WBID_DOT11, 0);
-    cw_ctrl_hdr_t ctrl = CW_CTRL_INIT(msg_type, seq_num);
+
+    pkt.cw_hdr = CW_HDR_INIT(rid, CW_WBID_DOT11, 0);
+    pkt.ctrl_hdr = CW_CTRL_INIT(msg_type, seq_num);
 
     cw_buf_init(&tx, out, sizeof(out));
 
-    if (cw_hdr_put(&tx, &hdr) < 0)
+    if (cw_hdr_put(&tx, &pkt.cw_hdr) < 0)
         return -1;
 
     /* Save cotrol header offset.  */
     size_t ctrl_start = tx.offset;
 
-    if (cw_ctrl_hdr_put(&tx, &ctrl) < 0)
+    if (cw_ctrl_hdr_put(&tx, &pkt.ctrl_hdr) < 0)
         return -1;
 
     if (pack_fn && pack_fn(&tx) < 0)
@@ -362,20 +364,20 @@ static void send_ctl_error(int sock, uint32_t req_type, uint8_t seq, uint8_t rid
                            uint32_t result_code)
 {
     cw_buf_t tx;
+    cw_pkt_t pkt;
     uint8_t out[CW_PACKET_SIZE];
-    cw_hdr_t hdr = CW_HDR_INIT(rid, CW_WBID_DOT11, 0);
+
+    pkt.cw_hdr = CW_HDR_INIT(rid, CW_WBID_DOT11, 0);
+    pkt.ctrl_hdr = CW_CTRL_INIT(req_type + 1, seq);
 
     cw_buf_init(&tx, out, sizeof(out));
 
-    if (cw_hdr_put(&tx, &hdr) < 0)
+    if (cw_hdr_put(&tx, &pkt.cw_hdr) < 0)
         return;
 
     size_t ctrl_start = tx.offset;
-    /* TODO: use macro function CW_CTRL_INIT(). */
-    cw_ctrl_hdr_t ctrl = {
-        .msg_type = req_type + 1, .seq_num = seq, .msg_elem_len = 0, .flags = 0,
-    };
-    if (cw_ctrl_hdr_put(&tx, &ctrl) < 0)
+
+    if (cw_ctrl_hdr_put(&tx, &pkt.ctrl_hdr) < 0)
         return;
 
     if (cw_tlv_put32(&tx, CW_MSG_ELEM_RESULT_CODE, result_code) < 0)
@@ -522,6 +524,7 @@ static void *data_plane_thread(void *arg)
         ssize_t n;
         cw_buf_t rx;
         cw_hdr_t hdr;
+        wtp_peer_t *wtp = NULL; /* WTP peer, pointer to WTP-peer table  */
         uint8_t in[CW_PACKET_SIZE];
         struct sockaddr_storage peer;
         socklen_t peer_len = sizeof(peer);
@@ -819,7 +822,7 @@ static void *cli_ac_thread(void *arg)
     return NULL;
 }
 
-static int handle_discovery_req(int ctrl_sock, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len, cw_buf_t rx)
+static int handle_discovery_req(ac_ctx_t ac, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len, cw_buf_t rx)
 {
     wtp_peer_t *p = NULL;
     cw_discovery_req_t req;
@@ -830,7 +833,7 @@ static int handle_discovery_req(int ctrl_sock, cw_pkt_t pkt, struct sockaddr_sto
         return 1;
     }
 
-    if (handle_cached_duplicate(ctrl_sock, p, &peer, peer_len, pkt.ctrl_hdr.seq_num) != 0)
+    if (handle_cached_duplicate(ac.ctrl_sock, p, &peer, peer_len, pkt.ctrl_hdr.seq_num) != 0)
         return 1; /* duplicate resent from cache, or stale ignored */
     if (cw_discovery_request_get(&rx, &req, &dr) == 0) {
         CW_LOG_I("<- Discovery Request (seq=%u, model=%s)",
@@ -839,7 +842,7 @@ static int handle_discovery_req(int ctrl_sock, cw_pkt_t pkt, struct sockaddr_sto
             p->state = CW_STATE_DISCOVERY;
             p->seq_num = pkt.ctrl_hdr.seq_num;
         }
-        send_ctrl_reply(ctrl_sock, &peer, peer_len,
+        send_ctrl_reply(ac.ctrl_sock, &peer, peer_len,
                 CW_CTRL_MSG_DISCOVERY_RES, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
                 pack_discovery_resp_wrapper, p);
         CW_LOG_I("-> Sent Discovery Response");
@@ -848,19 +851,19 @@ static int handle_discovery_req(int ctrl_sock, cw_pkt_t pkt, struct sockaddr_sto
          * 1. Missing Mandatory Message Element -> Result 20;
          * 2. Unrecognized Message Element -> Result 21;
          * 3. malformed -> discard silently. TODO: where did it come from??*/
-        send_ctl_error(ctrl_sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid, &peer, peer_len,
+        send_ctl_error(ac.ctrl_sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid, &peer, peer_len,
                 CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
         CW_LOG_I("<- Discovery Request (seq=%u) missing mandatory element", pkt.ctrl_hdr.seq_num);
     }
     else if (dr == CAPWAP_DECODE_UNKNOWN) {
-        send_ctl_error(ctrl_sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid, &peer, peer_len,
+        send_ctl_error(ac.ctrl_sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid, &peer, peer_len,
                 CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
         CW_LOG_I("<- Discovery Request (seq=%u) had unrecognized element", pkt.ctrl_hdr.seq_num);
     }
     return 0;
 }
 
-static int handle_primary_discovery_req(int sock, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len, cw_buf_t rx)
+static int handle_primary_discovery_req(ac_ctx_t ac, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len, cw_buf_t rx)
 {
     /* RFC 5415 §5.3/§5.4: a Run-state WTP that lost its primary AC
      * probes for it with a Primary Discovery Request; the AC answers
@@ -870,26 +873,26 @@ static int handle_primary_discovery_req(int sock, cw_pkt_t pkt, struct sockaddr_
     cw_discovery_req_t preq;
     capwap_decode_result_t pdr;
     wtp_peer_t *p = peer_find(&peer);           /* WTP already known (Run) */
-    if (handle_cached_duplicate(sock, p, &peer, peer_len, pkt.ctrl_hdr.seq_num) != 0)
+    if (handle_cached_duplicate(ac.ctrl_sock, p, &peer, peer_len, pkt.ctrl_hdr.seq_num) != 0)
         return 0;
     if (cw_discovery_request_get(&rx, &preq, &pdr) == 0) {
         CW_LOG_I("<- Primary Discovery Request (seq=%u, model=%s)",
                 pkt.ctrl_hdr.seq_num, preq.board_data.model_num);
         if (p)
             p->seq_num = pkt.ctrl_hdr.seq_num;          /* keep the session intact */
-        send_ctrl_reply(sock, &peer, peer_len,
+        send_ctrl_reply(ac.ctrl_sock, &peer, peer_len,
                 CW_CTRL_MSG_PRIMARY_DISCOVERY_RES, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
                 pack_discovery_resp_wrapper, p);
         CW_LOG_I("-> Sent Primary Discovery Response (primary AC available)");
     } else {
         if (pdr == CAPWAP_DECODE_MISSING) {
-            send_ctl_error(sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
+            send_ctl_error(ac.ctrl_sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
                     &peer, peer_len,
                     CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
             CW_LOG_I("<- Primary Discovery (seq=%u) missing mandatory element",
                     pkt.ctrl_hdr.seq_num);
         } else if (pdr == CAPWAP_DECODE_UNKNOWN) {
-            send_ctl_error(sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
+            send_ctl_error(ac.ctrl_sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
                     &peer, peer_len,
                     CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
             CW_LOG_I("<- Primary Discovery (seq=%u) had unrecognized element",
@@ -953,12 +956,12 @@ static int handle_join_req(ac_ctx_t *ac, cw_pkt_t pkt, struct sockaddr_storage p
     return 0;
 }
 
-static int handle_configuration_status_req(int sock, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len, cw_buf_t rx)
+static int handle_configuration_status_req(ac_ctx_t ac, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len, cw_buf_t rx)
 {
     cw_config_status_req_t req;
     capwap_decode_result_t dr;
     wtp_peer_t *p = peer_find(&peer);
-    if (handle_cached_duplicate(sock, p, &peer, peer_len, pkt.ctrl_hdr.seq_num) != 0)
+    if (handle_cached_duplicate(ac.ctrl_sock, p, &peer, peer_len, pkt.ctrl_hdr.seq_num) != 0)
         return 0; /* duplicate resent from cache, or stale ignored */
     if (cw_config_status_req_get(&rx, &req, &dr) == 0) {
         CW_LOG_I("<- Config Status Request (seq=%u, ac=%s)",
@@ -980,17 +983,17 @@ static int handle_configuration_status_req(int sock, cw_pkt_t pkt, struct sockad
             p->state = CW_STATE_CONFIGURE;
             p->seq_num = pkt.ctrl_hdr.seq_num;
         }
-        send_ctrl_reply(sock, &peer, peer_len,
+        send_ctrl_reply(ac.ctrl_sock, &peer, peer_len,
                 CW_CTRL_MSG_CONFIGURATION_STATUS_RES, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
                 pack_config_resp_wrapper, p);
         CW_LOG_I("-> Sent Config Status Response");
     } else if (dr == CAPWAP_DECODE_MISSING) {
-        send_ctl_error(sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid, &peer, peer_len,
+        send_ctl_error(ac.ctrl_sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid, &peer, peer_len,
                 CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
         CW_LOG_I("<- Config Status (seq=%u) missing mandatory element",
                 pkt.ctrl_hdr.seq_num);
     } else if (dr == CAPWAP_DECODE_UNKNOWN) {
-        send_ctl_error(sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid, &peer, peer_len,
+        send_ctl_error(ac.ctrl_sock, pkt.ctrl_hdr.msg_type, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid, &peer, peer_len,
                 CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
         CW_LOG_I("<- Config Status (seq=%u) had unrecognized element",
                 pkt.ctrl_hdr.seq_num);
@@ -998,11 +1001,11 @@ static int handle_configuration_status_req(int sock, cw_pkt_t pkt, struct sockad
     return 0;
 }
 
-static int handle_change_state_event_req(int sock, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len, cw_buf_t rx)
+static int handle_change_state_event_req(ac_ctx_t ac, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len, cw_buf_t rx)
 {
     cw_change_state_event_req_t req;
     wtp_peer_t *p = peer_find(&peer);
-    if (handle_cached_duplicate(sock, p, &peer, peer_len, pkt.ctrl_hdr.seq_num) != 0)
+    if (handle_cached_duplicate(ac.ctrl_sock, p, &peer, peer_len, pkt.ctrl_hdr.seq_num) != 0)
         return 0; /* duplicate resent from cache, or stale ignored */
     /* Multi-radio RID bookkeeping (§3.4): a radio-specific Change State
      * must address a radio the WTP advertised in Join (or RID 0, the
@@ -1036,7 +1039,7 @@ static int handle_change_state_event_req(int sock, cw_pkt_t pkt, struct sockaddr
             p->cs_deadline_ms = now_ms() + (int64_t)CW_TIMER_CHANGE_STATE_PENDING * 1000;
             pthread_mutex_unlock(&g_peers_lock);
         }
-        send_ctrl_reply(sock, &peer, peer_len,
+        send_ctrl_reply(ac.ctrl_sock, &peer, peer_len,
                 CW_CTRL_MSG_CHANGE_STATE_EVENT_RES, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
                 pack_change_state_resp_wrapper, p);
         if (p)
@@ -1049,7 +1052,7 @@ static int handle_change_state_event_req(int sock, cw_pkt_t pkt, struct sockaddr
     return 0;
 }
 
-static int handle_echo_req(int sock, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len)
+static int handle_echo_req(ac_ctx_t ac, cw_pkt_t pkt, struct sockaddr_storage peer, socklen_t peer_len)
 {
     wtp_peer_t *p = peer_find(&peer);
     CW_LOG_I("<- Recv Echo Request (seq=%u)", pkt.ctrl_hdr.seq_num);
@@ -1062,7 +1065,7 @@ static int handle_echo_req(int sock, cw_pkt_t pkt, struct sockaddr_storage peer,
         p->cs_pending = false;
         pthread_mutex_unlock(&g_peers_lock);
     }
-    send_ctrl_reply(sock, &peer, peer_len,
+    send_ctrl_reply(ac.ctrl_sock, &peer, peer_len,
             CW_CTRL_MSG_ECHO_RES, pkt.ctrl_hdr.seq_num, pkt.cw_hdr.rid,
             cw_echo_resp_put, p);
     CW_LOG_I("-> Sent Echo Response (seq=%u)", pkt.ctrl_hdr.seq_num);
@@ -1219,11 +1222,11 @@ reparse_datagram:
          * occurs in one of them?  */
         switch (pkt.ctrl_hdr.msg_type) {
         case CW_CTRL_MSG_DISCOVERY_REQ: {
-            handle_discovery_req(ac.ctrl_sock, pkt, peer, peer_len, rx);
+            handle_discovery_req(ac, pkt, peer, peer_len, rx);
             break;
         }
         case CW_CTRL_MSG_PRIMARY_DISCOVERY_REQ: {
-            handle_primary_discovery_req(ac.ctrl_sock, pkt, peer, peer_len, rx);
+            handle_primary_discovery_req(ac, pkt, peer, peer_len, rx);
             break;
         }
         case CW_CTRL_MSG_JOIN_REQ: {
@@ -1231,15 +1234,15 @@ reparse_datagram:
             break;
         }
         case CW_CTRL_MSG_CONFIGURATION_STATUS_REQ: {
-            handle_configuration_status_req(ac.ctrl_sock, pkt, peer, peer_len, rx);
+            handle_configuration_status_req(ac, pkt, peer, peer_len, rx);
             break;
         }
         case CW_CTRL_MSG_CHANGE_STATE_EVENT_REQ: {
-            handle_change_state_event_req(ac.ctrl_sock, pkt, peer, peer_len, rx);
+            handle_change_state_event_req(ac, pkt, peer, peer_len, rx);
             break;
         }
         case CW_CTRL_MSG_ECHO_REQ: {
-            handle_echo_req(ac.ctrl_sock, pkt, peer, peer_len);
+            handle_echo_req(ac, pkt, peer, peer_len);
             break;
         }
         default:

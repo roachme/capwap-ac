@@ -46,6 +46,22 @@ typedef struct ac_context {
     char ac_name[CW_MAX_STR_LEN];   /* AC name */
 } ac_ctx_t;
 
+
+static bool is_wtp_supperted_vendor(void)
+{
+    return true;
+}
+
+static bool is_wtp_supperted_board_version(void)
+{
+    return true;
+}
+
+static bool is_wtp_supperted_hardware_model(void)
+{
+    return true;
+}
+
 static int send_ctrl_reply(int sock, const struct sockaddr_storage *peer, socklen_t peer_len,
                            uint32_t msg_type, uint8_t seq_num, uint8_t rid,
                            int (*pack_fn)(cw_buf_t *),
@@ -898,12 +914,12 @@ static int handle_primary_discovery_req(int sock, cw_ctrl_hdr_t ctrl, struct soc
     return 0;
 }
 
-static int handle_join_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
+static int handle_join_req(ac_ctx_t *ac, cw_ctrl_hdr_t ctrl, struct sockaddr_storage peer, socklen_t peer_len, cw_hdr_t hdr, cw_buf_t rx)
 {
     cw_join_request_t req;
     capwap_decode_result_t dr;
     wtp_peer_t *p = peer_find_or_create(&peer, peer_len);
-    if (handle_cached_duplicate(sock, p, &peer, peer_len, ctrl.seq_num) != 0)
+    if (handle_cached_duplicate(ac->ctrl_sock, p, &peer, peer_len, ctrl.seq_num) != 0)
         return 0; /* duplicate resent from cache, or stale ignored */
     if (cw_join_request_get(&rx, &req, &dr) == 0) {
         CW_LOG_I("<- Join Request (seq=%u, wtp=%s, loc=%s)",
@@ -919,7 +935,7 @@ static int handle_join_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage
             learn_wtp_radios(p, &req);
             pthread_mutex_unlock(&g_peers_lock);
         }
-        send_ctrl_reply(sock, &peer, peer_len,
+        send_ctrl_reply(ac->ctrl_sock, &peer, peer_len,
                 CW_CTRL_MSG_JOIN_RES, ctrl.seq_num, hdr.rid,
                 pack_join_resp_wrapper, p);
         {
@@ -931,16 +947,23 @@ static int handle_join_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage
                     connected_wtps(), MAX_WTP_PEERS, p ? rsum : "(none)");
         }
     } else if (dr == CAPWAP_DECODE_MISSING) {
-        send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+        send_ctl_error(ac->ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
                 CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
         CW_LOG_I("<- Join Request (seq=%u) missing mandatory element",
                 ctrl.seq_num);
     } else if (dr == CAPWAP_DECODE_UNKNOWN) {
-        send_ctl_error(sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+        send_ctl_error(ac->ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
                 CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
         CW_LOG_I("<- Join Request (seq=%u) had unrecognized element",
                 ctrl.seq_num);
+    } else if (connected_wtps() >= MAX_WTP_PEERS) {
+        send_ctl_error(ac->ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+                CW_RESULT_JOIN_FAILURE_RESOURCE_DEPLETION);
+        CW_LOG_I("<- Join Request (seq=%u): AC reached WTP limit",
+                ctrl.seq_num);
     }
+
+    /* TODO: add check for other Join Result Codes */
 
     return 0;
 }
@@ -1212,7 +1235,7 @@ reparse_datagram:
             break;
         }
         case CW_CTRL_MSG_JOIN_REQ: {
-            handle_join_req(ac.ctrl_sock, ctrl, peer, peer_len, hdr, rx);
+            handle_join_req(&ac, ctrl, peer, peer_len, hdr, rx);
             break;
         }
         case CW_CTRL_MSG_CONFIGURATION_STATUS_REQ: {

@@ -17,8 +17,7 @@
 
 #include "peer.h"
 #include "config.h"
-#include "../common/tap.h"
-#include "../common/pcap.h"
+#include "../common/capwap_common.h"
 #include "../libcapwap/src/common.h"
 #include "../libcapwap/include/capwap/capwap.h"
 
@@ -71,7 +70,7 @@ static int send_ctrl_reply(int sock, const struct sockaddr_storage *peer, sockle
 {
     cw_buf_t tx;
     uint8_t out[CW_PACKET_SIZE];
-    cw_hdr_t hdr = CW_HDR_INIT(rid, 1);
+    cw_hdr_t hdr = CW_HDR_INIT(rid, CW_WBID_DOT11, 0);
     cw_ctrl_hdr_t ctrl = CW_CTRL_INIT(msg_type, seq_num);
 
     cw_buf_init(&tx, out, sizeof(out));
@@ -370,7 +369,7 @@ static void send_ctl_error(int sock, uint32_t req_type, uint8_t seq, uint8_t rid
 {
     cw_buf_t tx;
     uint8_t out[CW_PACKET_SIZE];
-    cw_hdr_t hdr = CW_HDR_INIT(rid, 1);
+    cw_hdr_t hdr = CW_HDR_INIT(rid, CW_WBID_DOT11, 0);
 
     cw_buf_init(&tx, out, sizeof(out));
 
@@ -536,15 +535,19 @@ static void *data_plane_thread(void *arg)
         if ((n = recvfrom(ac->data_sock, in, sizeof(in), 0, (struct sockaddr *)&peer, &peer_len)) > 0) {
             cw_buf_init(&rx, in, (size_t)n);
 
+            /* Capture the raw data-plane datagram (both K=1 keep-alives and
+             * K=0 bridge frames, incl. STA<->STA traffic) into the shared
+             * pcap file, port 5247. Captured BEFORE cw_hdr_get consumes the
+             * transport header, so the whole datagram (header + body) is
+             * written, mirroring the control-plane capture in handle_receive(). */
+            rx.offset = (size_t)n;
+            pcap_save_data_rx(&rx, "ac.pcap");
+            rx.offset = 0;
+
             if (cw_hdr_get(&rx, &hdr) < 0) {
                 CW_LOG_E("Malformed data plane header");
                 continue;
             }
-
-            /* Capture the raw data-plane datagram (both K=1 keep-alives and
-             * K=0 bridge frames, incl. STA<->STA traffic) into the shared
-             * pcap file, port 5247. */
-            pcap_save_data_rx(&rx, "ac.pcap");
 
             if (hdr.flags & CW_HDR_FLAG_K) {
                 /* K=1: keep-alive echo request; copy of the original logic. */
@@ -581,7 +584,7 @@ static void *data_plane_thread(void *arg)
                 wtp->data_bound = true;
                 pthread_mutex_unlock(&g_peers_lock);
 
-                cw_hdr_t resp_hdr = CW_HDR_INIT(hdr.rid, hdr.wbid);
+                cw_hdr_t resp_hdr = CW_HDR_INIT(hdr.rid, hdr.wbid, 0);
                 uint8_t out[CW_PACKET_SIZE];
                 cw_buf_t tx;
                 cw_buf_init(&tx, out, sizeof(out));

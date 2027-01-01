@@ -16,6 +16,7 @@
 #include <net/if.h>
 
 #include "peer.h"
+#include "config.h"
 #include "../common/tap.h"
 #include "../common/pcap.h"
 #include "../libcapwap/src/common.h"
@@ -46,7 +47,7 @@ typedef struct ac_context {
     char ac_name[CW_MAX_STR_LEN];   /* AC name */
 } ac_ctx_t;
 
-
+/*
 static bool is_wtp_supperted_vendor(void)
 {
     return true;
@@ -61,6 +62,7 @@ static bool is_wtp_supperted_hardware_model(void)
 {
     return true;
 }
+*/
 
 static int send_ctrl_reply(int sock, const struct sockaddr_storage *peer, socklen_t peer_len,
                            uint32_t msg_type, uint8_t seq_num, uint8_t rid,
@@ -69,7 +71,7 @@ static int send_ctrl_reply(int sock, const struct sockaddr_storage *peer, sockle
 {
     cw_buf_t tx;
     uint8_t out[CW_PACKET_SIZE];
-    cw_hdr_t hdr = CW_HRD_INIT(rid);
+    cw_hdr_t hdr = CW_HDR_INIT(rid, 1);
     cw_ctrl_hdr_t ctrl = CW_CTRL_INIT(msg_type, seq_num);
 
     cw_buf_init(&tx, out, sizeof(out));
@@ -368,7 +370,7 @@ static void send_ctl_error(int sock, uint32_t req_type, uint8_t seq, uint8_t rid
 {
     cw_buf_t tx;
     uint8_t out[CW_PACKET_SIZE];
-    cw_hdr_t hdr = CW_HRD_INIT(rid);
+    cw_hdr_t hdr = CW_HDR_INIT(rid, 1);
 
     cw_buf_init(&tx, out, sizeof(out));
 
@@ -579,16 +581,7 @@ static void *data_plane_thread(void *arg)
                 wtp->data_bound = true;
                 pthread_mutex_unlock(&g_peers_lock);
 
-                cw_hdr_t resp_hdr = {
-                    .preamble   = 0,
-                    .hlen       = 2,
-                    .rid        = hdr.rid,
-                    .wbid       = hdr.wbid,
-                    .flags      = 0, /* K=0 */
-                    .frag_id    = 0,
-                    .frag_offset= 0,
-                };
-
+                cw_hdr_t resp_hdr = CW_HDR_INIT(hdr.rid, hdr.wbid);
                 uint8_t out[CW_PACKET_SIZE];
                 cw_buf_t tx;
                 cw_buf_init(&tx, out, sizeof(out));
@@ -836,7 +829,7 @@ static int handle_discovery_req(int ctrl_sock, cw_ctrl_hdr_t ctrl, struct sockad
     capwap_decode_result_t dr;
 
     if (!(p = peer_find_or_create(&peer, peer_len))) {
-        // TODO: send discovery response that max WTP limit is reached.
+        CW_LOG_W("<- Discovery Request: AC could not allocate peer. Drop silently");
         return 1;
     }
 
@@ -853,24 +846,19 @@ static int handle_discovery_req(int ctrl_sock, cw_ctrl_hdr_t ctrl, struct sockad
                 CW_CTRL_MSG_DISCOVERY_RES, ctrl.seq_num, hdr.rid,
                 pack_discovery_resp_wrapper, p);
         CW_LOG_I("-> Sent Discovery Response");
-    } else {
+    } else if (dr == CAPWAP_DECODE_MISSING) {
         /* RFC5415 Section 4.6.35:
          * 1. Missing Mandatory Message Element -> Result 20;
          * 2. Unrecognized Message Element -> Result 21;
          * 3. malformed -> discard silently. TODO: where did it come from??*/
-        if (dr == CAPWAP_DECODE_MISSING) {
-            send_ctl_error(ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
-                    &peer, peer_len,
-                    CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
-            CW_LOG_I("<- Discovery Request (seq=%u) missing mandatory element",
-                    ctrl.seq_num);
-        } else if (dr == CAPWAP_DECODE_UNKNOWN) {
-            send_ctl_error(ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid,
-                    &peer, peer_len,
-                    CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
-            CW_LOG_I("<- Discovery Request (seq=%u) had unrecognized element",
-                    ctrl.seq_num);
-        }
+        send_ctl_error(ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+                CW_RESULT_FAILURE_MISSING_MANDATORY_ELEM);
+        CW_LOG_I("<- Discovery Request (seq=%u) missing mandatory element", ctrl.seq_num);
+    }
+    else if (dr == CAPWAP_DECODE_UNKNOWN) {
+        send_ctl_error(ctrl_sock, ctrl.msg_type, ctrl.seq_num, hdr.rid, &peer, peer_len,
+                CW_RESULT_FAILURE_UNRECOGNIZED_ELEM);
+        CW_LOG_I("<- Discovery Request (seq=%u) had unrecognized element", ctrl.seq_num);
     }
     return 0;
 }
@@ -1087,10 +1075,14 @@ static int handle_echo_req(int sock, cw_ctrl_hdr_t ctrl, struct sockaddr_storage
 int main(void)
 {
     ac_ctx_t ac;
+    ac_cfg_t cfg;
+    cw_hdr_t hdr;
     int opt_sock = 0;
     cw_ctrl_hdr_t ctrl;
-    pthread_t data_thread;
+    wtp_peer_t *p = NULL;
     pthread_t cli_thread;
+    pthread_t data_thread;
+
     /* Bound the control recv so the loop can periodically reap expired
      * ChangeStatePendingTimer peers instead of blocking forever. */
     struct timeval rcv_tv = {
@@ -1103,8 +1095,14 @@ int main(void)
         .sin6_addr   = in6addr_any,          /* :: - accept all, incl. v4-mapped */
     };
 
-    /* TODO: use debug toggle from AC config.  */
-    CW_LOG_INIT("AC", true);
+    if (ac_config_parse(&cfg)) {
+        /* NOTE: use fprintf() instead of CW_LOG_E() because config contains
+         * debug flag needed for CW_LOG_INIT().  */
+        fprintf(stderr, "AC: could not parse config file\n");
+        return 1;
+    }
+
+    CW_LOG_INIT("AC", cfg.debug);
 
     /* Dual-stack control socket (RFC 5415 §3.1.1 transport): bind AF_INET6 on
      * the unspecified address with IPV6_V6ONLY=0, so native IPv6 peers (::1)
@@ -1164,7 +1162,6 @@ int main(void)
 reparse_datagram:
         {
         cw_buf_t rx;
-        cw_hdr_t hdr;
 
         /* rx wraps the raw datagram just received: data=in, capac=n, offset=0.
          * Initialise it before use so offset points at the first byte. */
@@ -1192,8 +1189,7 @@ reparse_datagram:
          * bit is a fragment and is combined (per peer + Fragment ID) before the
          * control header can be parsed. */
         if (hdr.flags & CW_HDR_FLAG_F) {
-            wtp_peer_t *p = peer_find_or_create(&peer, peer_len);
-            if (!p) {
+            if (!(p = peer_find_or_create(&peer, peer_len))) {
                 CW_LOG_E("Dropping fragment (table full)");
                 continue;
             }

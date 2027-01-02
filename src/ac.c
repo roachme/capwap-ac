@@ -1080,6 +1080,29 @@ static int handle_echo_req(ac_ctx_t ac, wtp_peer_t *wtp, cw_pkt_t pkt)
     return 0;
 }
 
+/* Control-plane housekeeping, run once per control-socket receive timeout:
+ * reap WTP sessions that stalled or went silent, discard abandoned fragment
+ * sets, and retransmit responses that never got acknowledged (RFC 5415
+ * §4.7.6/§4.8.1). Returns the number of sessions removed this tick. */
+static int control_plane_housekeeping(int ctrl_sock)
+{
+    int removed = reap_expired_change_state();
+    if (removed > 0)
+        CW_LOG_I("WTP sessions removed after ChangeStatePendingTimer (active=%d/%d)",
+               connected_wtps(), MAX_WTP_PEERS);
+
+    int idle = reap_idle_peers();
+    if (idle > 0)
+        CW_LOG_I("WTP sessions removed after idle timeout (active=%d/%d)",
+               connected_wtps(), MAX_WTP_PEERS);
+    removed += idle;
+
+    expire_stale_fragments();
+    retransmit_stale_responses(ctrl_sock);
+
+    return removed;
+}
+
 int main(void)
 {
     int opt_sock = 0;
@@ -1154,14 +1177,7 @@ int main(void)
          * listening (a silent WTP that drops off the control channel is dropped
          * this way rather than leaking its peer slot). */
         if (n <= 0) {
-            if (reap_expired_change_state() > 0)
-                CW_LOG_I("WTP sessions removed after ChangeStatePendingTimer (active=%d/%d)",
-                       connected_wtps(), MAX_WTP_PEERS);
-            if (reap_idle_peers() > 0)
-                CW_LOG_I("WTP sessions removed after idle timeout (active=%d/%d)",
-                       connected_wtps(), MAX_WTP_PEERS);
-            expire_stale_fragments();
-            retransmit_stale_responses(ac.ctrl_sock);
+            control_plane_housekeeping(ac.ctrl_sock);
             continue;
         }
 

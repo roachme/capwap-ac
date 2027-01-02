@@ -3,7 +3,7 @@
 
 #include <stdio.h>
 #include <stdbool.h>
-#include "../libcapwap/include/capwap/capwap.h"
+#include "../capwap-lib/include/capwap/capwap.h"
 
 #define AC_CFG_INIT() (ac_cfg_t) {  \
     .debug = true,                  \

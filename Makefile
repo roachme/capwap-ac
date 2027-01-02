@@ -27,10 +27,10 @@ $(BUILD_DIR):
 # sub-make once the .a exists, so edits to e.g. common/pcap.c would never be
 # recompiled into libcommon.a.
 COMMON_SRCS = $(wildcard common/*.c) $(wildcard common/*.h)
-LIBCAPWAP_SRCS = $(wildcard libcapwap/src/*.c) $(wildcard libcapwap/include/capwap/*.h)
+LIBCAPWAP_SRCS = $(wildcard capwap-lib/src/*.c) $(wildcard capwap-lib/include/capwap/*.h)
 
 $(LIBCAPWAP): $(LIBCAPWAP_SRCS) | $(BUILD_DIR)
-	$(MAKE) -C libcapwap
+	$(MAKE) -C capwap-lib
 
 $(LIBCOMMON): $(COMMON_SRCS) | $(BUILD_DIR)
 	$(MAKE) -C common

@@ -15,7 +15,7 @@
 #include "peer.h"
 #include "sta.h"
 #include "util.h"
-#include "../libcapwap/include/capwap/capwap.h"
+#include "../capwap-lib/include/capwap/capwap.h"
 
 wtp_peer_t g_peers[MAX_WTP_PEERS];
 pthread_mutex_t g_peers_lock = PTHREAD_MUTEX_INITIALIZER;

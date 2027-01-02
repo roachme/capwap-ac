@@ -14,7 +14,7 @@
 #include <pthread.h>
 #include <arpa/inet.h>
 
-#include "../libcapwap/include/capwap/capwap.h"
+#include "../capwap-lib/include/capwap/capwap.h"
 
 /** Number of simultaneous WTP sessions the AC can track.
  *  Kept equal to the AC's advertised max-WTP capacity (@ref CW_AC_MAX_WTPS) so

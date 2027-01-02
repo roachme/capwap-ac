@@ -20,8 +20,8 @@
 #include "util.h"
 #include "config.h"
 #include "../common/capwap_common.h"
-#include "../libcapwap/src/common.h"
-#include "../libcapwap/include/capwap/capwap.h"
+#include "../capwap-lib/src/common.h"
+#include "../capwap-lib/include/capwap/capwap.h"
 
 /* How often the control-plane loop wakes to reap expired timers (ms). Must be
  * far below ChangeStatePendingTimer (25s) so expiry is detected promptly. */

@@ -1301,8 +1301,10 @@ int main(void)
 
         /* Parse the transport header, fragment-reassemble as needed, and
          * produce a complete datagram ready for dispatch. */
-        if (process_datagram(&wtp, &pkt, in, &n) == 0)
-            dispatch_control_message(ac, &wtp, &pkt, in, (size_t)n);
+        if (process_datagram(&wtp, &pkt, in, &n) != 0)
+            continue; /* not a complete/malformed control message */
+
+        dispatch_control_message(ac, &wtp, &pkt, in, (size_t)n);
     }
 
     close(ac.ctrl_sock);

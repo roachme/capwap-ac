@@ -2,7 +2,7 @@
 	path = common
 	url = https://github.com/roachme/capwap-common.git
 	branch = main
-[submodule "libcapwap"]
-	path = libcapwap
-	url = https://github.com/roachme/libcapwap.git
+[submodule "capwap-lib"]
+	path = capwap-lib
+	url = https://github.com/roachme/capwap-lib.git
 	branch = main

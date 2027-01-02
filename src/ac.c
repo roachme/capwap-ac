@@ -1103,10 +1103,129 @@ static int control_plane_housekeeping(int ctrl_sock)
     return removed;
 }
 
+/* Parse a control-plane datagram's transport header and fragment-reassemble it
+ * into a complete message. `pkt` and `in`/`n` are passed by pointer: a partially
+ * reassembled fragmented datagram is fed back through the loop (RFC 5415
+ * §3.4/§4.3) until the full message is assembled in `in`/`*n`. Returns:
+ *   0  a complete datagram is ready in `in`; pkt->ctrl_hdr is parsed for dispatch
+ *  -1  dropped (malformed header, held partial, or discarded fragment set) */
+static int process_datagram(wtp_peer_t *wtp, cw_pkt_t *pkt,
+                            uint8_t *in, ssize_t *n)
+{
+    int rv;
+
+    do {
+        cw_buf_t rx;
+        uint8_t reasm[FRAG_REASM_SIZE]; /* assembled datagram handed to processing */
+
+        /* rx wraps the raw datagram just received: data=in, capac=*n, offset=0.
+         * Initialise it before use so offset points at the first byte. */
+        cw_buf_init(&rx, in, (size_t)*n);
+
+        /* Save incoming (rx) traffic from WTPs into ac.pcap. The datagram
+         * is the full *n-byte buffer just received (offset is set to *n so
+         * pcap_save captures every byte; it is reset before header parsing).
+         * Outgoing AC responses are captured in send_ctrl_reply() into the
+         * same ac.pcap file, so the one capture holds both directions. */
+        rx.offset = (size_t)*n;
+        pcap_save_rx(&rx, "ac.pcap");
+        rx.offset = 0;
+
+        if (cw_hdr_get(&rx, &pkt->cw_hdr) < 0) {
+            CW_LOG_E("Malformed CAPWAP header");
+            return -1;
+        }
+
+        /* Any datagram with a valid CAPWAP header proves the control channel is
+         * up; refresh the sender's liveness timestamp for idle-session reaping. */
+        peer_touch(&wtp->ctrl_addr);
+
+        /* CAPWAP-level fragmentation (RFC 5415 §3.4/§4.3): a packet with the F
+         * bit is a fragment and is combined (per peer + Fragment ID) before the
+         * control header can be parsed. */
+        if (pkt->cw_hdr.flags & CW_HDR_FLAG_F) {
+            /* FIXME: if we find WTP-peer in here, why look for it again in
+             * handle_discovery_req, and similar functions below?  */
+            wtp_peer_t *p = peer_find_or_create(&wtp->ctrl_addr, wtp->ctrl_len);
+            if (!p) {
+                CW_LOG_E("Dropping fragment (table full)");
+                return -1;
+            }
+            size_t out_len = 0;
+            enum frag_result fr = process_fragment(p, &pkt->cw_hdr, in, (size_t)*n,
+                                                   reasm, &out_len);
+            if (fr != FRAG_COMPLETE)
+                return -1; /* held, dropped, or malformed fragment set */
+            if (out_len > CW_PACKET_SIZE) {
+                CW_LOG_E("Reassembled control message too large (%zu)", out_len);
+                return -1;
+            }
+            /* The reassembled datagram is no longer a fragment (process_fragment
+             * cleared F/L), so rewrite `in` and loop to re-parse it as a whole. */
+            memcpy(in, reasm, out_len);
+            *n = (ssize_t)out_len;
+            rv = 1;           /* re-run the loop on the finished datagram */
+            continue;
+        }
+
+        if (cw_ctrl_hdr_get(&rx, &pkt->ctrl_hdr) < 0) {
+            CW_LOG_E("Malformed CAPWAP header");
+            return -1;
+        }
+
+        rv = 0;               /* complete, ready to dispatch */
+    } while (rv == 1);
+
+    return rv;
+}
+
+/* Dispatch a fully-parsed control message (transport + control headers already
+ * read from `in`/`n` into pkt) to the appropriate per-message-type handler. */
+static void dispatch_control_message(ac_ctx_t ac, wtp_peer_t *wtp,
+                                     const cw_pkt_t *pkt, const uint8_t *in,
+                                     size_t n)
+{
+    cw_buf_t rx;
+    cw_buf_init(&rx, (uint8_t *)in, n);
+
+    /* TODO: functions should return code status. What do to when error
+     * occurs in one of them?  */
+    switch (pkt->ctrl_hdr.msg_type) {
+    case CW_CTRL_MSG_DISCOVERY_REQ: {
+        handle_discovery_req(ac, wtp, *pkt, rx);
+        break;
+    }
+    case CW_CTRL_MSG_PRIMARY_DISCOVERY_REQ: {
+        handle_primary_discovery_req(ac, wtp, *pkt, rx);
+        break;
+    }
+    case CW_CTRL_MSG_JOIN_REQ: {
+        handle_join_req(&ac, wtp, *pkt, rx);
+        break;
+    }
+    case CW_CTRL_MSG_CONFIGURATION_STATUS_REQ: {
+        handle_configuration_status_req(ac, wtp, *pkt, rx);
+        break;
+    }
+    case CW_CTRL_MSG_CHANGE_STATE_EVENT_REQ: {
+        handle_change_state_event_req(ac, wtp, *pkt, rx);
+        break;
+    }
+    case CW_CTRL_MSG_ECHO_REQ: {
+        handle_echo_req(ac, wtp, *pkt);
+        break;
+    }
+    default:
+        /* TODO: maybe add some info like from who this malformed control
+         * message came from?  */
+        CW_LOG_W("Unknown message type: %u", pkt->ctrl_hdr.msg_type);
+        break;
+    }
+}
+
 int main(void)
 {
     int opt_sock = 0;
-    wtp_peer_t *p = NULL;
     pthread_t cli_thread;
     pthread_t data_thread;
     ac_ctx_t ac = AC_CTX_INIT();
@@ -1169,7 +1288,6 @@ int main(void)
 
     while (1) {
         uint8_t in[CW_PACKET_SIZE];
-        uint8_t reasm[FRAG_REASM_SIZE]; /* assembled datagram handed to processing */
 
         ssize_t n = recvfrom(ac.ctrl_sock, in, sizeof(in), 0, (struct sockaddr *)&wtp.ctrl_addr, &wtp.ctrl_len);
 
@@ -1181,102 +1299,10 @@ int main(void)
             continue;
         }
 
-reparse_datagram:
-        {
-        cw_buf_t rx;
-
-        /* rx wraps the raw datagram just received: data=in, capac=n, offset=0.
-         * Initialise it before use so offset points at the first byte. */
-        cw_buf_init(&rx, in, (size_t)n);
-
-        /* Save incoming (rx) traffic from WTPs into ac.pcap. The datagram
-         * is the full n-byte buffer just received (offset is set to n so
-         * pcap_save captures every byte; it is reset before header parsing).
-         * Outgoing AC responses are captured in send_ctrl_reply() into the
-         * same ac.pcap file, so the one capture holds both directions. */
-        rx.offset = (size_t)n;
-        pcap_save_rx(&rx, "ac.pcap");
-        rx.offset = 0;
-
-        if (cw_hdr_get(&rx, &pkt.cw_hdr) < 0) {
-            CW_LOG_E("Malformed CAPWAP header");
-            continue;
-        }
-
-        /* Any datagram with a valid CAPWAP header proves the control channel is
-         * up; refresh the sender's liveness timestamp for idle-session reaping. */
-        peer_touch(&wtp.ctrl_addr);
-
-        /* CAPWAP-level fragmentation (RFC 5415 §3.4/§4.3): a packet with the F
-         * bit is a fragment and is combined (per peer + Fragment ID) before the
-         * control header can be parsed. */
-        if (pkt.cw_hdr.flags & CW_HDR_FLAG_F) {
-            /* FIXME: if we find WPT-peer in here, why look for it again in handle_discovery_req,
-             * and similair functions below?  */
-            if (!(p = peer_find_or_create(&wtp.ctrl_addr, wtp.ctrl_len))) {
-                CW_LOG_E("Dropping fragment (table full)");
-                continue;
-            }
-            size_t out_len = 0;
-            enum frag_result fr = process_fragment(p, &pkt.cw_hdr, in, (size_t)n,
-                                                   reasm, &out_len);
-            if (fr == FRAG_NEED_MORE) {
-                continue; /* wait for more fragments of this set */
-            } else if (fr == FRAG_DROP) {
-                continue; /* malformed/overlapping/oversized fragment */
-            }
-            /* FRAG_COMPLETE: reassemble the full datagram and process it
-             * through the normal control-message path. The processing loop
-             * works on `in`, so the assembled result must fit. */
-            if (out_len > CW_PACKET_SIZE) {
-                CW_LOG_E("Reassembled control message too large (%zu)",
-                        out_len);
-                continue;
-            }
-            memcpy(in, reasm, out_len);
-            n = (ssize_t)out_len;
-            goto reparse_datagram;
-        }
-
-        if (cw_ctrl_hdr_get(&rx, &pkt.ctrl_hdr) < 0) {
-            CW_LOG_E("Malformed CAPWAP header");
-            continue;
-        }
-
-        /* TODO: functions should return code status. What do to when error
-         * occurs in one of them?  */
-        switch (pkt.ctrl_hdr.msg_type) {
-        case CW_CTRL_MSG_DISCOVERY_REQ: {
-            handle_discovery_req(ac, &wtp, pkt, rx);
-            break;
-        }
-        case CW_CTRL_MSG_PRIMARY_DISCOVERY_REQ: {
-            handle_primary_discovery_req(ac, &wtp, pkt, rx);
-            break;
-        }
-        case CW_CTRL_MSG_JOIN_REQ: {
-            handle_join_req(&ac, &wtp, pkt, rx);
-            break;
-        }
-        case CW_CTRL_MSG_CONFIGURATION_STATUS_REQ: {
-            handle_configuration_status_req(ac, &wtp, pkt, rx);
-            break;
-        }
-        case CW_CTRL_MSG_CHANGE_STATE_EVENT_REQ: {
-            handle_change_state_event_req(ac, &wtp, pkt, rx);
-            break;
-        }
-        case CW_CTRL_MSG_ECHO_REQ: {
-            handle_echo_req(ac, &wtp, pkt);
-            break;
-        }
-        default:
-            /* TODO: maybe add some info like from who this malformed control
-             * message came from?  */
-            CW_LOG_W("Unknown message type: %u", pkt.ctrl_hdr.msg_type);
-            break;
-        }
-        } /* end reparse_datagram block */
+        /* Parse the transport header, fragment-reassemble as needed, and
+         * produce a complete datagram ready for dispatch. */
+        if (process_datagram(&wtp, &pkt, in, &n) == 0)
+            dispatch_control_message(ac, &wtp, &pkt, in, (size_t)n);
     }
 
     close(ac.ctrl_sock);

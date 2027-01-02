@@ -79,7 +79,7 @@ void peer_touch(const struct sockaddr_storage *addr)
     for (size_t i = 0; i < MAX_WTP_PEERS; i++) {
         if (!g_peers[i].in_use)
             continue;
-        if (peer_addr_cmp(&g_peers[i].addr, addr) == 0) {
+        if (peer_addr_cmp(&g_peers[i].ctrl_addr, addr) == 0) {
             g_peers[i].last_rx_ms = now_ms();
             break;
         }
@@ -105,7 +105,7 @@ wtp_peer_t *peer_find(const struct sockaddr_storage *addr)
     for (size_t i = 0; i < MAX_WTP_PEERS; i++) {
         if (!g_peers[i].in_use)
             continue;
-        if (peer_addr_cmp(&g_peers[i].addr, addr) == 0) {
+        if (peer_addr_cmp(&g_peers[i].ctrl_addr, addr) == 0) {
             pthread_mutex_unlock(&g_peers_lock);
             return &g_peers[i];
         }
@@ -129,6 +129,29 @@ wtp_peer_t *peer_find_by_data_addr(const struct sockaddr_storage *addr)
     return NULL;
 }
 
+wtp_peer_t *peer_get(const struct sockaddr_storage *addr, socklen_t addr_len)
+{
+    wtp_peer_t *p = NULL;
+
+    pthread_mutex_lock(&g_peers_lock);
+    if ((p = peer_find(addr)) != NULL)
+        return p;
+
+    for (size_t i = 0; i < MAX_WTP_PEERS; i++) {
+        if (g_peers[i].in_use)
+            continue;
+        memset(&g_peers[i], 0, sizeof(g_peers[i]));
+        g_peers[i].in_use     = true;
+        g_peers[i].ctrl_addr       = *addr;
+        g_peers[i].ctrl_len   = addr_len;
+        g_peers[i].state      = CW_STATE_JOIN;
+        p = &g_peers[i];
+        break;
+    }
+    pthread_mutex_unlock(&g_peers_lock);
+    return p;
+}
+
 wtp_peer_t *peer_find_or_create(const struct sockaddr_storage *addr, socklen_t addr_len)
 {
     wtp_peer_t *p = NULL;
@@ -137,7 +160,7 @@ wtp_peer_t *peer_find_or_create(const struct sockaddr_storage *addr, socklen_t a
     for (size_t i = 0; i < MAX_WTP_PEERS; i++) {
         if (!g_peers[i].in_use)
             continue;
-        if (peer_addr_cmp(&g_peers[i].addr, addr) == 0) {
+        if (peer_addr_cmp(&g_peers[i].ctrl_addr, addr) == 0) {
             p = &g_peers[i];
             break;
         }
@@ -148,8 +171,8 @@ wtp_peer_t *peer_find_or_create(const struct sockaddr_storage *addr, socklen_t a
                 continue;
             memset(&g_peers[i], 0, sizeof(g_peers[i]));
             g_peers[i].in_use     = true;
-            g_peers[i].addr       = *addr;
-            g_peers[i].addr_len   = addr_len;
+            g_peers[i].ctrl_addr       = *addr;
+            g_peers[i].ctrl_len   = addr_len;
             g_peers[i].state      = CW_STATE_JOIN;
             p = &g_peers[i];
             break;
@@ -190,7 +213,7 @@ int reap_idle_peers(void)
             continue;
 
         char ipbuf[INET6_ADDRSTRLEN];
-        peer_addr_str(&p->addr, ipbuf, sizeof(ipbuf));
+        peer_addr_str(&p->ctrl_addr, ipbuf, sizeof(ipbuf));
         CW_LOG_I("Idle timeout (%ds) for %s WTP %s (ctrl %s) -> removing session",
                (int)deadline_sec, p->state >= CW_STATE_RUN ? "RUN" : "pre-RUN",
                p->wtp_name[0] ? p->wtp_name : "(unnamed)", ipbuf);
@@ -221,7 +244,7 @@ int reap_expired_change_state(void)
         if (now < g_peers[i].cs_deadline_ms)
             continue;
         char ipbuf[INET6_ADDRSTRLEN];
-        peer_addr_str(&g_peers[i].addr, ipbuf, sizeof(ipbuf));
+        peer_addr_str(&g_peers[i].ctrl_addr, ipbuf, sizeof(ipbuf));
         CW_LOG_I("ChangeStatePendingTimer expired for WTP %s (ctrl %s) -> removing session",
                g_peers[i].wtp_name[0] ? g_peers[i].wtp_name : "(unnamed)", ipbuf);
         station_flush_peer_locked(&g_peers[i]);
@@ -282,7 +305,7 @@ int retransmit_stale_responses(int sock)
 
         if (p->rtx_count >= CW_PROTO_VAR_MAX_RETRANSMISSIONS) {
             char ipbuf[INET6_ADDRSTRLEN];
-            peer_addr_str(&p->addr, ipbuf, sizeof(ipbuf));
+            peer_addr_str(&p->ctrl_addr, ipbuf, sizeof(ipbuf));
             CW_LOG_I("MaxRetransmissions exceeded for WTP %s (ctrl %s) -> removing session",
                    p->wtp_name[0] ? p->wtp_name : "(unnamed)", ipbuf);
             station_flush_peer_locked(p);
@@ -292,7 +315,7 @@ int retransmit_stale_responses(int sock)
         }
 
         sendto(sock, p->resp_cache, p->resp_cache_len, 0,
-               (const struct sockaddr *)&p->addr, p->addr_len);
+               (const struct sockaddr *)&p->ctrl_addr, p->ctrl_len);
         p->rtx_count++;
         p->rtx_deadline_ms = now + (int64_t)CW_TIMER_RETRANSMIT_INTERVAL * 1000;
         CW_LOG_I("-> Retransmit Response (seq=%u, attempt %u/%u) to %s",

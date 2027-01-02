@@ -64,8 +64,8 @@ typedef struct frag_reasm {
  */
 typedef struct wtp_peer {
     bool              in_use;              /**< slot is allocated to a live session */
-    struct sockaddr_storage addr;          /**< control-plane endpoint (IP + src port) */
-    socklen_t         addr_len;            /**< length of @p addr */
+    struct sockaddr_storage ctrl_addr;     /**< control-plane endpoint (IP + src port) */
+    socklen_t         ctrl_len;            /**< length of @p addr */
     struct sockaddr_storage data_addr;     /**< data-plane endpoint (IP + src port) */
     socklen_t         data_len;            /**< length of @p data_addr */
     uint8_t           session_id[CW_SESSION_ID_LEN]; /**< CAPWAP session ID */
@@ -104,10 +104,21 @@ typedef struct wtp_peer {
     frag_reasm_t      frag;                /**< control-message reassembly state */
 } wtp_peer_t;
 
+/* TODO: set default values for the rest of fields  */
+#define AC_WTP_INIT() (wtp_peer_t) {    \
+    .in_use = false,                    \
+}
+
 /** The peer table. One @ref wtp_peer_t per connected WTP. */
 extern wtp_peer_t g_peers[MAX_WTP_PEERS];
 /** Guards @ref g_peers and @ref g_stations (peer and station tables). */
 extern pthread_mutex_t g_peers_lock;
+
+
+/**
+ *@brief Get peer from table or create a slot if peer not found in the table
+ */
+wtp_peer_t *peer_get(const struct sockaddr_storage *addr, socklen_t addr_len);
 
 /**
  * @brief Find an existing peer or allocate an empty slot for one.
